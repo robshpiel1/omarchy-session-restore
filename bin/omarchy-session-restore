@@ -127,9 +127,8 @@ webapp_url() {
 desktop_entry_for_class() {
   local class=$1 dir file lc
   lc=${class,,}
-  local IFS=:
-  local dirs=(${XDG_DATA_HOME:-$HOME/.local/share} ${XDG_DATA_DIRS:-/usr/local/share:/usr/share})
-  unset IFS
+  local -a dirs
+  IFS=: read -ra dirs <<<"${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
   for dir in "${dirs[@]}"; do
     for file in "$dir/applications/$class.desktop" "$dir/applications/$lc.desktop"; do
       [[ -f $file ]] && { basename "$file"; return 0; }

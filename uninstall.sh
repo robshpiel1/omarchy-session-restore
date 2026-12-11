@@ -45,7 +45,7 @@ rm -f "$HOME/.local/state/omarchy/toggles/session-restore"
 
 if (( purge )); then
   step "Deleting saved sessions and settings"
-  rm -rf "$STATE_DIR" "$CONFIG_DIR/$NAME"
+  rm -rf "${STATE_DIR:?}" "${CONFIG_DIR:?}/$NAME"
 else
   echo "Kept your saved sessions ($STATE_DIR) and skip list ($CONFIG_DIR/$NAME). Use --purge to delete them."
 fi

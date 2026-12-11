@@ -1,0 +1,15 @@
+# Apps that omarchy-session-restore never saves or reopens.
+#
+# One pattern per line (extended regular expression), matched against the
+# window class. Find an app's class with:  hyprctl clients | grep class
+# Prefix a line with "workspace:" to skip everything on a workspace instead.
+#
+# Built in, and always skipped: Omarchy shell surfaces, file pickers and
+# portal dialogs, password prompts, screen-share pickers, the webcam overlay,
+# and the drop-down console (special:qconsole).
+#
+# Examples:
+# ^steam$
+# ^org\.gnome\.Calculator$
+# ^brave-x\.com__-Default$        # the X web app
+# workspace:^special:scratchpad$

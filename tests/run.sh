@@ -1,0 +1,90 @@
+#!/bin/bash
+#
+# Tests that run anywhere (no Hyprland needed): the pure helpers, and an
+# install / reinstall / uninstall round trip in a throwaway home directory.
+
+set -uo pipefail
+
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+pass=0 fail=0
+
+check() {
+  local desc=$1; shift
+  if "$@"; then
+    pass=$((pass + 1)); printf '  \033[32mok\033[0m   %s\n' "$desc"
+  else
+    fail=$((fail + 1)); printf '  \033[31mFAIL\033[0m %s\n' "$desc"
+  fi
+}
+not() { ! "$@"; }
+matches() { [[ $1 =~ $2 ]]; }
+eq() { [[ $1 == "$2" ]] || { printf '       expected: %s\n       got:      %s\n' "$2" "$1"; return 1; }; }
+
+SANDBOX=$(mktemp -d)
+trap 'rm -rf "$SANDBOX"' EXIT
+
+echo "helpers"
+(
+  export HOME=$SANDBOX/unit XDG_CONFIG_HOME=$SANDBOX/unit/.config XDG_STATE_HOME=$SANDBOX/unit/.local/state
+  # shellcheck source=../bin/omarchy-session-restore
+  source "$REPO/bin/omarchy-session-restore"
+
+  check "web app class decodes to its URL" eq "$(webapp_url 'x.com__')" "https://x.com/"
+  check "web app path segments decode" eq "$(webapp_url 'app.slack.com__client')" "https://app.slack.com/client"
+  check "installed PWA ids are not URLs" not webapp_url abcdefghijklmnopabcdefghijklmnop
+  [[ 'brave-icloud.com__-Default' =~ $WEBAPP_CLASS ]]
+  check "web app class pattern captures the host" eq "${BASH_REMATCH[2]}" "icloud.com__"
+  check "terminal classes are recognised" matches Alacritty "$TERMINAL_CLASSES"
+  check "browser classes are recognised" matches brave-browser "$BROWSER_CLASSES"
+
+  mkdir -p "$XDG_CONFIG_HOME/omarchy-session-restore"
+  printf '%s\n' '# comment' '^steam$   # trailing comment' '' 'workspace:^7$' >"$XDG_CONFIG_HOME/omarchy-session-restore/skip"
+  load_skips
+  check "built-in skip: shell surfaces" should_skip org.quickshell 1
+  check "built-in skip: drop-down console" should_skip foot special:qconsole
+  check "user skip by class" should_skip steam 1
+  check "user skip by workspace" should_skip foot 7
+  check "ordinary windows are kept" not should_skip slack 2
+  exit $((fail > 0))
+) || fail=$((fail + 1))
+
+echo "install / uninstall"
+(
+  H=$SANDBOX/home
+  mkdir -p "$H/.config/hypr" "$H/.config/omarchy/extensions" "$SANDBOX/stubs"
+  printf -- '-- Extra autostart processes.\n' >"$H/.config/hypr/autostart.lua"
+  printf '{\n  // comments\n}\n' >"$H/.config/omarchy/extensions/omarchy-menu.jsonc"
+  for stub in hyprctl socat uwsm-app; do printf '#!/bin/sh\nexit 0\n' >"$SANDBOX/stubs/$stub"; done
+  cat >"$SANDBOX/stubs/omarchy-toggle" <<'EOF'
+#!/bin/sh
+f="$HOME/.local/state/omarchy/toggles/$1"; mkdir -p "$(dirname "$f")"
+case $2 in on) touch "$f" ;; off) rm -f "$f" ;; esac
+EOF
+  chmod +x "$SANDBOX/stubs/"*
+  run() { env -i HOME="$H" PATH="$SANDBOX/stubs:/usr/bin:/bin" "$@" >/dev/null 2>&1; }
+
+  run "$REPO/install.sh"; check "install succeeds" test $? -eq 0
+  check "command installed" test -x "$H/.local/bin/omarchy-session-restore"
+  check "login hook added" grep -q 'omarchy-session-restore start' "$H/.config/hypr/autostart.lua"
+  check "on by default" test -f "$H/.local/state/omarchy/toggles/session-restore"
+  check "skip list written" test -f "$H/.config/omarchy-session-restore/skip"
+  check "menu row added" grep -q '"trigger.toggle.session-restore"' "$H/.config/omarchy/extensions/omarchy-menu.jsonc"
+  check "menu still ends with its closing brace" eq "$(tail -n1 "$H/.config/omarchy/extensions/omarchy-menu.jsonc")" "}"
+
+  run "$H/.local/bin/omarchy-session-restore" off
+  run "$REPO/install.sh"
+  check "reinstall adds the hook only once" eq "$(grep -c 'omarchy-session-restore start' "$H/.config/hypr/autostart.lua")" 1
+  check "reinstall adds the menu row only once" eq "$(grep -c 'trigger.toggle.session-restore' "$H/.config/omarchy/extensions/omarchy-menu.jsonc")" 1
+  check "reinstall keeps it off when turned off" test ! -f "$H/.local/state/omarchy/toggles/session-restore"
+
+  run "$REPO/uninstall.sh"; check "uninstall succeeds" test $? -eq 0
+  check "login hook removed" not grep -q omarchy-session-restore "$H/.config/hypr/autostart.lua"
+  check "autostart.lua otherwise untouched" eq "$(cat "$H/.config/hypr/autostart.lua")" "-- Extra autostart processes."
+  check "menu row removed" not grep -q session-restore "$H/.config/omarchy/extensions/omarchy-menu.jsonc"
+  check "command removed" test ! -e "$H/.local/bin/omarchy-session-restore"
+  exit $((fail > 0))
+) || fail=$((fail + 1))
+
+echo
+if (( fail )); then echo "FAILED"; exit 1; fi
+echo "all tests passed"

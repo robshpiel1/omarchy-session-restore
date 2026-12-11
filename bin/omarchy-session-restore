@@ -1,0 +1,557 @@
+#!/bin/bash
+#
+# omarchy-session-restore: reopen the apps you had open, on the workspaces you
+# had them on, when you log back in to Omarchy (Hyprland).
+#
+# MIT License. See README.md for how it works.
+
+set -uo pipefail
+
+VERSION="0.1.0"
+NAME="omarchy-session-restore"
+TOGGLE="session-restore"
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/$NAME"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/$NAME"
+RUNTIME_DIR="${OSR_RUNTIME_DIR:-${XDG_RUNTIME_DIR:-/tmp}/$NAME}"
+TOGGLE_FLAG="$HOME/.local/state/omarchy/toggles/$TOGGLE"
+
+SESSION_FILE="$STATE_DIR/session.json"
+HISTORY_DIR="$STATE_DIR/history"
+LOG_FILE="$STATE_DIR/log"
+SKIP_FILE="$CONFIG_DIR/skip"
+READY_FILE="$RUNTIME_DIR/ready"
+LOCK_FILE="$RUNTIME_DIR/watch.lock"
+
+HISTORY_KEEP=${OSR_HISTORY_KEEP:-20}     # old snapshots to keep
+SAVE_DEBOUNCE=${OSR_SAVE_DEBOUNCE:-3}    # seconds of quiet after a window event
+SAVE_INTERVAL=${OSR_SAVE_INTERVAL:-60}   # periodic save (catches terminal cwd changes)
+RESTORE_TIMEOUT=${OSR_RESTORE_TIMEOUT:-45}
+RELAUNCH_AFTER=${OSR_RELAUNCH_AFTER:-8}  # seconds before launching an app again for extra windows
+
+# Windows that are never saved. Match the window class (extended regex). Users
+# add their own in ~/.config/omarchy-session-restore/skip.
+BUILTIN_SKIP_CLASSES=(
+  '^$'
+  '^org\.quickshell$'                # Omarchy shell surfaces
+  '^xdg-desktop-portal'              # file pickers and portal dialogs
+  '[Pp]olkit'                        # password prompts
+  '[Pp]inentry'
+  '^hyprland-(preview-)?share-picker$'
+  '^WebcamOverlay-'
+  '^org\.freedesktop\.impl\.portal'
+)
+BUILTIN_SKIP_WORKSPACES=(
+  '^special:qconsole$'               # Omarchy's drop-down console
+)
+
+TERMINAL_CLASSES='^(foot|footclient|Alacritty|kitty|com\.mitchellh\.ghostty|org\.wezfurlong\.wezterm)$'
+BROWSER_CLASSES='^(brave-browser|google-chrome|chromium|Chromium|microsoft-edge|vivaldi-stable|opera|helium|firefox|zen|librewolf)$'
+WEBAPP_CLASS='^(brave|chrome|chromium|msedge|vivaldi|opera|helium)-(.+)-(Default|Profile [0-9]+)$'
+
+# ---------------------------------------------------------------- helpers ----
+
+log() {
+  mkdir -p "$STATE_DIR"
+  printf '%s %s\n' "$(date '+%F %T')" "$*" >>"$LOG_FILE"
+  [[ -t 2 ]] && printf '%s\n' "$*" >&2
+  return 0
+}
+
+die() { printf '%s: %s\n' "$NAME" "$*" >&2; exit 1; }
+
+enabled() { [[ -f $TOGGLE_FLAG ]]; }
+
+trim_log() {
+  [[ -f $LOG_FILE ]] || return 0
+  if (( $(wc -l <"$LOG_FILE") > 2000 )); then
+    tail -n 1000 "$LOG_FILE" >"$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
+  fi
+}
+
+need_hyprland() {
+  [[ -n ${HYPRLAND_INSTANCE_SIGNATURE:-} ]] || die "not running inside a Hyprland session"
+}
+
+skip_patterns() {
+  local kind=$1 line
+  if [[ $kind == class ]]; then
+    printf '%s\n' "${BUILTIN_SKIP_CLASSES[@]}"
+  else
+    printf '%s\n' "${BUILTIN_SKIP_WORKSPACES[@]}"
+  fi
+  [[ -f $SKIP_FILE ]] || return 0
+  while IFS= read -r line || [[ -n $line ]]; do
+    line="${line%%#*}"
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    [[ -z $line ]] && continue
+    if [[ $kind == workspace ]]; then
+      [[ $line == workspace:* ]] && printf '%s\n' "${line#workspace:}"
+    else
+      [[ $line != workspace:* ]] && printf '%s\n' "${line#class:}"
+    fi
+  done <"$SKIP_FILE"
+}
+
+load_skips() {
+  mapfile -t SKIP_CLASS < <(skip_patterns class)
+  mapfile -t SKIP_WS < <(skip_patterns workspace)
+}
+
+should_skip() {
+  local class=$1 workspace=$2 p
+  for p in "${SKIP_CLASS[@]}"; do [[ $class =~ $p ]] && return 0; done
+  for p in "${SKIP_WS[@]}"; do [[ $workspace =~ $p ]] && return 0; done
+  return 1
+}
+
+# The directory the shell inside a terminal window is in.
+terminal_cwd() {
+  local pid=$1 child dir
+  child=$(pgrep -P "$pid" 2>/dev/null | head -n1)
+  for p in $child $pid; do
+    dir=$(readlink "/proc/$p/cwd" 2>/dev/null) && [[ -d $dir ]] && { printf '%s' "$dir"; return; }
+  done
+  printf '%s' "$HOME"
+}
+
+# Chromium names a web app window <browser>-<host><path, "/" as "__">-<profile>,
+# e.g. brave-x.com__-Default or brave-app.slack.com__client-Default.
+webapp_url() {
+  local middle=$1
+  [[ $middle =~ ^[a-p]{32}$ ]] && return 1   # installed PWA id, not a URL
+  printf 'https://%s' "${middle//__//}"
+}
+
+desktop_entry_for_class() {
+  local class=$1 dir file lc
+  lc=${class,,}
+  local IFS=:
+  local dirs=(${XDG_DATA_HOME:-$HOME/.local/share} ${XDG_DATA_DIRS:-/usr/local/share:/usr/share})
+  unset IFS
+  for dir in "${dirs[@]}"; do
+    for file in "$dir/applications/$class.desktop" "$dir/applications/$lc.desktop"; do
+      [[ -f $file ]] && { basename "$file"; return 0; }
+    done
+  done
+  for dir in "${dirs[@]}"; do
+    [[ -d $dir/applications ]] || continue
+    file=$(grep -lix "StartupWMClass=$class" "$dir"/applications/*.desktop 2>/dev/null | head -n1)
+    [[ -n $file ]] && { basename "$file"; return 0; }
+  done
+  return 1
+}
+
+# Print the command (one argument per line) that reopens a window.
+resolve_launch() {
+  local class=$1 pid=$2 cwd entry url exe
+  local -a argv=()
+
+  if [[ $class =~ $TERMINAL_CLASSES ]]; then
+    cwd=$(terminal_cwd "$pid")
+    case $class in
+      foot | footclient)        argv=(uwsm-app -- foot "--working-directory=$cwd") ;;
+      Alacritty)                argv=(uwsm-app -- alacritty --working-directory "$cwd") ;;
+      kitty)                    argv=(uwsm-app -- kitty --directory "$cwd") ;;
+      com.mitchellh.ghostty)    argv=(uwsm-app -- ghostty "--working-directory=$cwd") ;;
+      org.wezfurlong.wezterm)   argv=(uwsm-app -- wezterm start --cwd "$cwd") ;;
+    esac
+  elif [[ $class =~ $WEBAPP_CLASS ]]; then
+    if url=$(webapp_url "${BASH_REMATCH[2]}"); then
+      argv=(omarchy-launch-webapp "$url")
+    else
+      exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
+      argv=(uwsm-app -- "$exe" "--app-id=${BASH_REMATCH[2]}")
+    fi
+  elif [[ $class =~ $BROWSER_CLASSES ]] || tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null | grep -qx -- '--no-startup-window'; then
+    argv=(omarchy-launch-browser)
+  elif entry=$(desktop_entry_for_class "$class"); then
+    argv=(uwsm-app -- "$entry")
+  else
+    mapfile -t argv < <(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null)
+    [[ ${#argv[@]} -gt 0 && -n ${argv[0]} ]] || return 1
+    argv=(uwsm-app -- "${argv[@]}")
+  fi
+  printf '%s\n' "${argv[@]}"
+}
+
+shutting_down() {
+  pgrep -f 'omarchy-system (logout|reboot|firmware|shutdown)' >/dev/null 2>&1 && return 0
+  local s
+  s=$(systemctl is-system-running 2>/dev/null)
+  [[ $s == stopping ]] && return 0
+  s=$(systemctl --user is-system-running 2>/dev/null)
+  [[ $s == stopping ]] && return 0
+  return 1
+}
+
+# ------------------------------------------------------------------- save ----
+
+snapshot_json() {
+  local clients active class pid ws
+  clients=$(hyprctl clients -j 2>/dev/null) || return 1
+  active=$(hyprctl activeworkspace -j 2>/dev/null | jq -r '.name // empty')
+  load_skips
+
+  # One compact JSON object per line (titles may hold quotes, tabs or backslashes,
+  # so they never pass through a tab-separated field).
+  local windows="[]" line launch
+  while IFS= read -r line; do
+    class=$(jq -r .class <<<"$line"); pid=$(jq -r .pid <<<"$line"); ws=$(jq -r .workspace <<<"$line")
+    should_skip "$class" "$ws" && continue
+    launch=$(resolve_launch "$class" "$pid" | jq -R . | jq -sc .) || continue
+    [[ $launch == "[]" ]] && continue
+    windows=$(jq -c --argjson w "$line" --argjson l "$launch" '. + [($w | del(.pid)) + {launch: $l}]' <<<"$windows")
+  done < <(jq -c '
+      sort_by(.workspace.id, .at[0], .at[1])[]
+      | select(.mapped and (.hidden | not))
+      | {class, title, workspace: .workspace.name, monitor, floating,
+         fullscreen, at, size, pid}' <<<"$clients")
+
+  jq -n --arg v "$VERSION" --arg t "$(date -Iseconds)" --arg a "$active" --argjson w "$windows" \
+    '{version: $v, saved_at: $t, active_workspace: $a, windows: $w}'
+}
+
+cmd_save() {
+  local force=${1:-}
+  need_hyprland
+  mkdir -p "$STATE_DIR" "$HISTORY_DIR"
+
+  if [[ $force != --force ]]; then
+    if [[ ! -f $READY_FILE ]]; then
+      return 0   # login restore still running; don't overwrite what it is restoring
+    fi
+    if shutting_down; then
+      log "save skipped: session is ending"
+      return 0
+    fi
+  fi
+
+  local snap
+  snap=$(snapshot_json) || { log "save failed: hyprctl unavailable"; return 1; }
+
+  if [[ -f $SESSION_FILE ]] &&
+     [[ $(jq -c '.windows, .active_workspace' <<<"$snap") == $(jq -c '.windows, .active_workspace' "$SESSION_FILE" 2>/dev/null) ]]; then
+    return 0   # nothing changed
+  fi
+
+  if [[ -f $SESSION_FILE ]]; then
+    cp "$SESSION_FILE" "$HISTORY_DIR/$(date +%Y%m%d-%H%M%S).json"
+    ls -1t "$HISTORY_DIR"/*.json 2>/dev/null | tail -n +$((HISTORY_KEEP + 1)) | xargs -r rm -f
+  fi
+  printf '%s\n' "$snap" >"$SESSION_FILE.tmp" && mv "$SESSION_FILE.tmp" "$SESSION_FILE"
+  [[ $force == --force ]] && log "saved $(jq '.windows|length' "$SESSION_FILE") windows"
+  return 0
+}
+
+# ------------------------------------------------------------------ watch ----
+
+cmd_watch() {
+  need_hyprland
+  mkdir -p "$RUNTIME_DIR" "$STATE_DIR"
+  exec 9>"$LOCK_FILE"
+  flock -n 9 || die "already watching (another instance holds $LOCK_FILE)"
+  echo $$ >"$RUNTIME_DIR/watch.pid"
+
+  local sock="${XDG_RUNTIME_DIR}/hypr/${HYPRLAND_INSTANCE_SIGNATURE}/.socket2.sock"
+  [[ -S $sock ]] || die "Hyprland event socket not found: $sock"
+  log "watching window events (pid $$)"
+  trim_log
+
+  local pending=0 last_event=0 last_save=$SECONDS line rc
+  exec 3< <(exec socat -u "UNIX-CONNECT:$sock" - 2>/dev/null)
+  local reader=$!
+  trap 'kill "$reader" 2>/dev/null; rm -f "$RUNTIME_DIR/watch.pid"' EXIT
+  trap 'exit 0' TERM INT HUP
+  while :; do
+    IFS= read -r -t 1 line <&3
+    rc=$?
+    if (( rc == 0 )); then
+      case ${line%%>>*} in
+        openwindow | closewindow | movewindowv2 | changefloatingmode | fullscreen)
+          pending=1; last_event=$SECONDS ;;
+      esac
+    elif (( rc <= 128 )); then
+      log "Hyprland event socket closed; stopping watcher"
+      break
+    fi
+    if (( pending && SECONDS - last_event >= SAVE_DEBOUNCE )) || (( SECONDS - last_save >= SAVE_INTERVAL )); then
+      cmd_save
+      pending=0; last_save=$SECONDS
+    fi
+  done
+  rm -f "$RUNTIME_DIR/watch.pid"
+}
+
+# ---------------------------------------------------------------- restore ----
+
+dispatch() { hyprctl dispatch "$1" >/dev/null 2>&1; }
+
+move_silently() {
+  local address=$1 workspace=$2
+  dispatch "hl.dsp.window.move({ workspace = \"$workspace\", follow = false, window = \"address:$address\" })"
+}
+
+launch_argv() {
+  # $1: JSON array
+  local -a argv
+  mapfile -t argv < <(jq -r '.[]' <<<"$1")
+  log "  launch: ${argv[*]}"
+  setsid "${argv[@]}" >/dev/null 2>&1 </dev/null &
+  disown 2>/dev/null || true
+}
+
+cmd_restore() {
+  local snapshot=$SESSION_FILE dry_run=0 adopt=0 arg
+  for arg in "$@"; do
+    case $arg in
+      --dry-run) dry_run=1 ;;
+      --adopt) adopt=1 ;;
+      --*) die "unknown option: $arg" ;;
+      *) snapshot=$arg ;;
+    esac
+  done
+  [[ -f $snapshot ]] || { log "nothing to restore ($snapshot not found)"; return 0; }
+  jq -e '.windows' "$snapshot" >/dev/null 2>&1 || die "not a session file: $snapshot"
+
+  load_skips
+  local records
+  records=$(jq -c '.windows' "$snapshot")
+  local total
+  total=$(jq 'length' <<<"$records")
+  (( total > 0 )) || { log "saved session is empty"; return 0; }
+
+  if (( dry_run )); then
+    jq -r '.[] | "\(.workspace)\t\(.class)\t\(.launch | join(" "))"' <<<"$records" |
+      column -t -s $'\t' -N WORKSPACE,CLASS,COMMAND
+    return 0
+  fi
+
+  need_hyprland
+  log "restoring $total windows from $snapshot"
+
+  local -A claimed=() last_launch=() last_seen=()
+  local -a matched=()
+  local i key
+  for ((i = 0; i < total; i++)); do matched[i]=0; done
+
+  # At login, windows that are already open (autostarted apps) may stand in for
+  # saved ones. Run by hand, windows already open are left exactly where they are.
+  if (( ! adopt )); then
+    while read -r address; do claimed[$address]=1; done < <(hyprctl clients -j | jq -r '.[].address')
+  fi
+
+  # Launch each distinct command once; repeats are handled below.
+  local -a keys
+  mapfile -t keys < <(jq -r '.[] | .launch | tojson' <<<"$records" | awk '!seen[$0]++')
+  # Terminals open one window per launch, so each saved terminal gets its own.
+  local kclass count n
+  for key in "${keys[@]}"; do
+    kclass=$(jq -r --argjson k "$key" 'map(select(.launch == $k))[0].class' <<<"$records")
+    should_skip "$kclass" "" && continue
+    count=1
+    [[ $kclass =~ $TERMINAL_CLASSES ]] && count=$(jq --argjson k "$key" 'map(select(.launch == $k)) | length' <<<"$records")
+    for ((n = 0; n < count; n++)); do
+      launch_argv "$key"
+      sleep 0.2
+    done
+    last_launch[$key]=$SECONDS
+  done
+
+  local -a rec_class rec_title rec_ws rec_key
+  mapfile -t rec_class < <(jq -r '.[].class' <<<"$records")
+  mapfile -t rec_title < <(jq -r '.[].title // ""' <<<"$records")
+  mapfile -t rec_ws < <(jq -r '.[].workspace' <<<"$records")
+  mapfile -t rec_key < <(jq -c '.[].launch' <<<"$records")
+
+  # A new window is matched to the saved window it reopens by working out its
+  # launch command the same way a save does: a terminal in /tmp only stands in
+  # for a terminal saved in /tmp. A window whose command doesn't line up after a
+  # while (an app started through a wrapper) falls back to matching by class.
+  local -A first_seen=() win_key=()
+  local remaining=$total
+  local start=$SECONDS clients address class title pid best fallback j wkey
+  while (( SECONDS - start < RESTORE_TIMEOUT )); do
+    clients=$(hyprctl clients -j 2>/dev/null) || break
+    while IFS=$'\t' read -r address class pid title; do
+      [[ -n ${claimed[$address]:-} ]] && continue
+      : "${first_seen[$address]:=$SECONDS}"
+      if [[ -z ${win_key[$address]:-} ]]; then
+        # A terminal's shell may not have started yet; its folder is unknown until it has.
+        if [[ $class =~ $TERMINAL_CLASSES ]] && ! pgrep -P "$pid" >/dev/null 2>&1 &&
+           (( SECONDS - first_seen[$address] < 3 )); then
+          continue
+        fi
+        win_key[$address]=$(resolve_launch "$class" "$pid" | jq -R . | jq -sc .)
+      fi
+      wkey=${win_key[$address]}
+
+      best=-1 fallback=-1
+      for ((j = 0; j < total; j++)); do
+        (( matched[j] )) && continue
+        [[ ${rec_class[j]} == "$class" ]] || continue
+        if [[ ${rec_key[j]} == "$wkey" ]]; then
+          if [[ ${rec_title[j]} == "$title" ]]; then best=$j; break; fi
+          (( best < 0 )) && best=$j
+        elif (( fallback < 0 )); then
+          fallback=$j
+        fi
+      done
+      if (( best < 0 )); then
+        (( fallback >= 0 && SECONDS - first_seen[$address] >= RELAUNCH_AFTER )) || continue
+        best=$fallback
+      fi
+
+      matched[best]=1; claimed[$address]=1
+      last_seen[${rec_key[best]}]=$SECONDS
+      log "  $class -> workspace ${rec_ws[best]}"
+      move_silently "$address" "${rec_ws[best]}"
+    done < <(jq -r '.[] | select(.mapped) | [.address, .class, (.pid|tostring), .title] | @tsv' <<<"$clients")
+
+    remaining=0
+    for ((j = 0; j < total; j++)); do (( matched[j] )) || ((remaining++)); done
+    (( remaining == 0 )) && break
+
+    # An app that has had time to open all its windows and is still short
+    # (two terminals in the same folder, two browser windows) gets launched again.
+    for ((j = 0; j < total; j++)); do
+      (( matched[j] )) && continue
+      key=${rec_key[j]}
+      local quiet_since=${last_seen[$key]:-${last_launch[$key]:-0}}
+      (( ${last_launch[$key]:-0} > quiet_since )) && quiet_since=${last_launch[$key]}
+      if (( SECONDS - quiet_since >= RELAUNCH_AFTER )); then
+        launch_argv "$key"
+        last_launch[$key]=$SECONDS
+      fi
+    done
+    sleep 0.5
+  done
+
+  local active
+  active=$(jq -r '.active_workspace // empty' "$snapshot")
+  [[ -n $active ]] && dispatch "hl.dsp.focus({ workspace = \"$active\" })"
+
+  local restored=$((total - remaining))
+  log "restored $restored of $total windows"
+  if command -v omarchy-notification-send >/dev/null; then
+    omarchy-notification-send -g 󰑓 "Session restored" "Reopened $restored of $total windows" >/dev/null 2>&1 || true
+  fi
+}
+
+# ------------------------------------------------------------------ start ----
+
+# Called once at login from ~/.config/hypr/autostart.lua.
+cmd_start() {
+  need_hyprland
+  mkdir -p "$RUNTIME_DIR" "$STATE_DIR"
+  rm -f "$READY_FILE"
+  trim_log
+  log "login: $NAME $VERSION"
+
+  if enabled && [[ -f $SESSION_FILE ]]; then
+    # Let the desktop and the hidden prewarm browser come up first, so web apps
+    # open in it instead of racing it.
+    sleep 2
+    local i
+    for ((i = 0; i < 16; i++)); do
+      systemctl --user is-active --quiet omarchy-browser-prewarm.service && break
+      systemctl --user is-enabled --quiet omarchy-browser-prewarm.service 2>/dev/null || break
+      sleep 0.5
+    done
+    cmd_restore --adopt "$SESSION_FILE"
+  else
+    log "restore skipped ($(enabled && echo 'no saved session' || echo 'turned off'))"
+  fi
+
+  touch "$READY_FILE"
+  exec "$0" watch
+}
+
+# ----------------------------------------------------------------- status ----
+
+cmd_status() {
+  printf 'Reopen windows at login: %s\n' "$(enabled && echo on || echo off)"
+  if [[ -f $RUNTIME_DIR/watch.pid ]] && kill -0 "$(cat "$RUNTIME_DIR/watch.pid")" 2>/dev/null; then
+    printf 'Watcher: running (pid %s)\n' "$(cat "$RUNTIME_DIR/watch.pid")"
+  else
+    printf 'Watcher: not running\n'
+  fi
+  if [[ -f $SESSION_FILE ]]; then
+    printf 'Last saved: %s (%s windows)\n' "$(jq -r .saved_at "$SESSION_FILE")" "$(jq '.windows|length' "$SESSION_FILE")"
+    printf 'Session file: %s\n' "$SESSION_FILE"
+  else
+    printf 'Last saved: never\n'
+  fi
+}
+
+cmd_list() {
+  local file=${1:-$SESSION_FILE}
+  [[ -f $file ]] || die "no saved session"
+  jq -r '.windows[] | "\(.workspace)\t\(.class)\t\(.title)"' "$file" |
+    column -t -s $'\t' -N WORKSPACE,APP,TITLE
+}
+
+cmd_history() {
+  ls -1t "$HISTORY_DIR"/*.json 2>/dev/null | while read -r f; do
+    printf '%s  %2s windows  %s\n' "$(jq -r .saved_at "$f")" "$(jq '.windows|length' "$f")" "$f"
+  done
+}
+
+usage() {
+  cat <<EOF
+$NAME $VERSION - reopen your apps on their workspaces when you log back in
+
+Usage: $NAME <command>
+
+  status            Show whether it is on, and what was last saved
+  on | off | toggle Turn reopening at login on or off (same as: omarchy toggle $TOGGLE)
+  list [file]       Show the windows in the saved session
+  save              Save the current windows now
+  restore [file]    Reopen the saved session now (add --dry-run to only show commands)
+  history           List older saved sessions, to restore one by hand
+  start             Restore (if on) and start watching; run once at login
+  watch             Keep the saved session up to date as windows change
+
+Files:
+  $SESSION_FILE
+  $SKIP_FILE   (apps never to reopen)
+  $LOG_FILE
+EOF
+}
+
+cmd_toggle() {
+  omarchy-toggle "$TOGGLE" "$1" || return
+  local state
+  state=$(enabled && echo on || echo off)
+  printf 'Reopen windows at login: %s\n' "$state"
+  if [[ ! -t 1 ]] && command -v omarchy-notification-send >/dev/null; then
+    if [[ $state == on ]]; then
+      omarchy-notification-send -g 󰑓 "Reopen windows at login: on" "Your apps will come back on their workspaces after a restart" >/dev/null 2>&1
+    else
+      omarchy-notification-send -g 󰑓 "Reopen windows at login: off" "You'll start with an empty desktop" >/dev/null 2>&1
+    fi
+  fi
+  return 0
+}
+
+main() {
+  case ${1:-} in
+    start) cmd_start ;;
+    watch) cmd_watch ;;
+    save) cmd_save --force ;;
+    restore) shift; cmd_restore "$@" ;;
+    list) shift; cmd_list "$@" ;;
+    history) cmd_history ;;
+    status) cmd_status ;;
+    on | off | toggle) cmd_toggle "$1" ;;
+    -v | --version) echo "$NAME $VERSION" ;;
+    "" | -h | --help | help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+# Sourcing the script (as the tests do) loads the functions without running anything.
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  main "$@"
+fi

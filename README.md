@@ -105,7 +105,10 @@ removed as soon as their window appears.
 
 On each workspace, windows open one at a time in the order they were saved
 (left to right, top to bottom), so the tiling layout puts each one back where
-it was: left half, top right, bottom right. Different workspaces fill in at the
+it was: left half, top right, bottom right. Hyprland's tiling splits the window
+under the mouse pointer to make room, so just before each window opens the
+pointer is placed over where that window used to be; it goes back to where
+you left it when the restore is done. Different workspaces fill in at the
 same time. An app that doesn't show a window within 30 seconds is reported in
 the "Session restored" notification and isn't tried again. Web apps and the
 browser wait for the network first, so they don't open to a blank page.

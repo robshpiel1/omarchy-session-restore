@@ -447,6 +447,13 @@ launch_on() {
   dispatch "hl.dsp.exec_cmd($(lua_str "$cmd"), { workspace = $(lua_str "$workspace silent"), float = $floating })"
 }
 
+# Move the mouse pointer to "x,y" (as hyprctl cursorpos prints it).
+pointer_to() {
+  local xy=${1:-}
+  [[ $xy =~ ^-?[0-9]+,-?[0-9]+$ ]] || return 0
+  dispatch "hl.dsp.cursor.move({ x = ${xy%,*}, y = ${xy#*,} })"
+}
+
 # Web apps and the browser need the network up, or they open to a blank page.
 wait_for_network() {
   local i
@@ -485,15 +492,18 @@ cmd_restore() {
   need_hyprland
   log "restoring $total windows from $snapshot"
 
-  local -a rec_class rec_ws rec_key rec_float status launched_at
+  local -a rec_class rec_ws rec_key rec_float status launched_at uses_pointer
   mapfile -t rec_class < <(jq -r '.[].class' <<<"$records")
   mapfile -t rec_ws < <(jq -r '.[].workspace' <<<"$records")
   mapfile -t rec_key < <(jq -c '.[].launch' <<<"$records")
   mapfile -t rec_float < <(jq -r '.[] | (.floating == true)' <<<"$records")
+  # Where the middle of each window was, to point the tiling layout at it.
+  local -a rec_center
+  mapfile -t rec_center < <(jq -r '.[] | if (.at and .size) then "\(.at[0] + (.size[0] / 2 | floor)) \(.at[1] + (.size[1] / 2 | floor))" else "" end' <<<"$records")
 
   local j
   for ((j = 0; j < total; j++)); do
-    status[j]=pending; launched_at[j]=0
+    status[j]=pending; launched_at[j]=0; uses_pointer[j]=0
     should_skip "${rec_class[j]}" "${rec_ws[j]}" && status[j]=skipped
   done
 
@@ -503,7 +513,14 @@ cmd_restore() {
   local -a workspaces
   mapfile -t workspaces < <(printf '%s\n' "${rec_ws[@]}" | awk '!seen[$0]++')
 
-  trap 'rules_clear' EXIT
+  # Hyprland's tiling layout splits the window under the mouse pointer to make
+  # room for a new one. Before opening the second and later window on a
+  # workspace, the pointer goes to where that window was, so the right
+  # neighbour is split. It goes back where it was at the end.
+  local pointer_home
+  pointer_home=$(hyprctl cursorpos 2>/dev/null | tr -d ' ')
+
+  trap 'rules_clear; pointer_to "$pointer_home"' EXIT
 
   local -A claimed=()
   local address class ws
@@ -574,6 +591,19 @@ cmd_restore() {
         left=1
         local is_terminal=0
         [[ ${rec_class[j]} =~ $TERMINAL_CLASSES ]] && is_terminal=1
+        # The pointer is shared: one placement that needs it at a time.
+        local needs_pointer=0
+        if [[ ${rec_float[j]} != true && -n ${rec_center[j]} ]]; then
+          for ((k = 0; k < j; k++)); do
+            [[ ${rec_ws[k]} == "$w" && ${status[k]} != skipped ]] && { needs_pointer=1; break; }
+          done
+        fi
+        if (( needs_pointer )); then
+          for ((k = 0; k < total; k++)); do
+            [[ ${status[k]} == launched && ${uses_pointer[k]} == 1 ]] && { busy=1; break; }
+          done
+          (( busy )) && break
+        fi
         # One class rule per app at a time, so each window lands on its own workspace.
         if (( ! is_terminal )); then
           for ((k = 0; k < total; k++)); do
@@ -584,6 +614,10 @@ cmd_restore() {
             wait_for_network; network_ready=1
           fi
           rule_add "osr-$j" "${rec_class[j]}" "$w" "${rec_float[j]}"
+        fi
+        if (( needs_pointer )); then
+          pointer_to "${rec_center[j]// /,}"
+          uses_pointer[j]=1
         fi
         launch_on "${rec_key[j]}" "$w" "${rec_float[j]}"
         status[j]=launched; launched_at[j]=$SECONDS
@@ -599,6 +633,8 @@ cmd_restore() {
   local active
   active=$(jq -r '.active_workspace // empty' "$snapshot")
   [[ -n $active ]] && dispatch "hl.dsp.focus({ workspace = $(lua_str "$active") })"
+  # After the focus change, which can move the pointer onto the focused window.
+  pointer_to "$pointer_home"
 
   local restored=0 failed=()
   for ((j = 0; j < total; j++)); do

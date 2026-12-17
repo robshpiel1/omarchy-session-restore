@@ -4,7 +4,8 @@
 
 - Windows open directly on their own workspace instead of appearing on the
   current one and moving, and on each workspace they open in their saved order,
-  so the tiling layout comes back the way it was
+  so the tiling layout comes back the way it was (the pointer is placed over
+  each window's old spot as it opens, since Hyprland splits the window under it)
 - Programs running in terminals come back (btop, htop, Claude Code with
   `--continue`, ...), with a built-in list of commands that never run again by
   themselves, and `command:` lines in the skip list for your own

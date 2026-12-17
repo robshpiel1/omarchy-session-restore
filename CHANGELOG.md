@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.3.0
+
+- Now an Omarchy plugin: `omarchy plugin add <repo> --enable` installs it as a
+  background service in the Omarchy shell, with no config files changed. The
+  install script still works, for anyone who prefers it.
+- `start` restores only once per login, so a shell restart doesn't reopen
+  everything, and two starts at once (plugin plus install script) wait for
+  each other instead of racing
+- New `stop` command (used when the plugin is disabled or removed)
+- Reopening at login is turned on the first time it runs, whichever way it was
+  installed
+- README: install as a plugin, and what the tool runs and writes
+
 ## 0.2.0
 
 - Windows open directly on their own workspace instead of appearing on the

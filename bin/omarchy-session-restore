@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="0.2.0"
+VERSION="0.3.0"
 NAME="omarchy-session-restore"
 TOGGLE="session-restore"
 
@@ -370,7 +370,10 @@ cmd_watch() {
   need_hyprland
   mkdir -p "$RUNTIME_DIR" "$STATE_DIR"
   exec 9>"$LOCK_FILE"
-  flock -n 9 || die "already watching (another instance holds $LOCK_FILE)"
+  if ! flock -n 9; then
+    [[ -t 2 ]] && echo "$NAME: already watching" >&2
+    exit 0
+  fi
   echo $$ >"$RUNTIME_DIR/watch.pid"
 
   local sock="${XDG_RUNTIME_DIR}/hypr/${HYPRLAND_INSTANCE_SIGNATURE}/.socket2.sock"
@@ -659,36 +662,77 @@ cmd_restore() {
 # Called once at login from ~/.config/hypr/autostart.lua.
 cmd_start() {
   need_hyprland
-  mkdir -p "$RUNTIME_DIR" "$STATE_DIR"
-  rm -f "$READY_FILE"
+  mkdir -p "$RUNTIME_DIR"
   trim_log
-  log "login: $NAME $VERSION"
 
-  if enabled && [[ -f $SESSION_FILE ]]; then
-    # Let the desktop and the hidden prewarm browser come up first, so web apps
-    # open in it instead of racing it.
-    sleep 2
-    local i
-    for ((i = 0; i < 16; i++)); do
-      systemctl --user is-active --quiet omarchy-browser-prewarm.service && break
-      systemctl --user is-enabled --quiet omarchy-browser-prewarm.service 2>/dev/null || break
-      sleep 0.5
-    done
-    cmd_restore --adopt "$SESSION_FILE"
-  else
-    log "restore skipped ($(enabled && echo 'no saved session' || echo 'turned off'))"
+  # On by default: the first time it ever runs, turn reopening at login on.
+  if [[ ! -d $STATE_DIR ]]; then
+    mkdir -p "$STATE_DIR"
+    omarchy-toggle "$TOGGLE" on 2>/dev/null || true
+    log "first run: reopening at login turned on"
   fi
 
+  # Restore once per login. The Omarchy shell (which starts this as a plugin)
+  # can restart during a session; the marker lives in the runtime directory,
+  # which a logout or reboot clears, and names this Hyprland instance.
+  local marker="$RUNTIME_DIR/restored-${HYPRLAND_INSTANCE_SIGNATURE}"
+  exec 8>"$RUNTIME_DIR/start.lock"
+  # A second start waits here until the first has finished restoring.
+  flock 8
+  if [[ ! -f $marker ]]; then
+    rm -f "$READY_FILE"
+    log "login: $NAME $VERSION"
+    if enabled && [[ -f $SESSION_FILE ]]; then
+      # Let the desktop and the hidden prewarm browser come up first, so web apps
+      # open in it instead of racing it.
+      sleep 2
+      local i
+      for ((i = 0; i < 16; i++)); do
+        systemctl --user is-active --quiet omarchy-browser-prewarm.service && break
+        systemctl --user is-enabled --quiet omarchy-browser-prewarm.service 2>/dev/null || break
+        sleep 0.5
+      done
+      cmd_restore --adopt "$SESSION_FILE"
+    else
+      log "restore skipped ($(enabled && echo 'no saved session' || echo 'turned off'))"
+    fi
+    touch "$marker" "$READY_FILE"
+  fi
+  exec 8>&-
+
+  # Already watching (a second start in the same login): nothing more to do.
+  if watcher_pid >/dev/null; then
+    return 0
+  fi
   touch "$READY_FILE"
   exec "$0" watch
+}
+
+watcher_pid() {
+  local pid
+  [[ -f $RUNTIME_DIR/watch.pid ]] || return 1
+  pid=$(<"$RUNTIME_DIR/watch.pid")
+  kill -0 "$pid" 2>/dev/null || return 1
+  printf '%s\n' "$pid"
+}
+
+# Stop saving (the plugin being disabled or removed). Saved sessions are kept.
+cmd_stop() {
+  local pid
+  if pid=$(watcher_pid); then
+    kill "$pid" 2>/dev/null
+    log "watcher stopped"
+  fi
+  return 0
 }
 
 # ----------------------------------------------------------------- status ----
 
 cmd_status() {
   printf 'Reopen windows at login: %s\n' "$(enabled && echo on || echo off)"
-  if [[ -f $RUNTIME_DIR/watch.pid ]] && kill -0 "$(cat "$RUNTIME_DIR/watch.pid")" 2>/dev/null; then
-    printf 'Watcher: running (pid %s)\n' "$(cat "$RUNTIME_DIR/watch.pid")"
+  local pid
+  if pid=$(watcher_pid); then
+    printf 'Watcher: running (pid %s)\n' "$pid"
   else
     printf 'Watcher: not running\n'
   fi
@@ -725,7 +769,8 @@ Usage: $NAME <command>
   save              Save the current windows now
   restore [file]    Reopen the saved session now (add --dry-run to only show commands)
   history           List older saved sessions, to restore one by hand
-  start             Restore (if on) and start watching; run once at login
+  start             Restore (once per login, if on) and start watching
+  stop              Stop watching (saved sessions are kept)
   watch             Keep the saved session up to date as windows change
 
 Files:
@@ -753,6 +798,7 @@ cmd_toggle() {
 main() {
   case ${1:-} in
     start) cmd_start ;;
+    stop) cmd_stop ;;
     watch) cmd_watch ;;
     save) cmd_save --force ;;
     restore) shift; cmd_restore "$@" ;;

@@ -155,6 +155,10 @@ program you're back at a prompt, as before.
   you had in that folder.
 - A script started through an interpreter (`python3 /path/to/tool`) comes back
   as the script itself.
+- A command whose launcher hands over to an interpreter running inline code
+  (`hermes` runs `python3 -I -c '<code>'`) comes back as the command you
+  typed, with its arguments. Bash records that for every program it starts.
+  If it can't be found, the terminal reopens at a prompt instead.
 - Commands that change the system or your files, or ask for a password, are
   never run again by themselves: `sudo`, `su`, `rm`, `mv`, `cp`, `dd`,
   `rsync`, package managers (`pacman`, `yay`, `npm`, `pip`, `cargo`, ...),

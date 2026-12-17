@@ -48,7 +48,7 @@ echo "helpers"
 
   # Programs running in a terminal: stand-in processes with the right names.
   spawn() { bash -c "$1" >/dev/null 2>&1 & sleep 0.2; echo $!; }
-  join() { tr '\n' ' ' | sed 's/ $//'; }
+  join() { tr '\0\n' '  ' | sed 's/ *$//'; }
   tool=$SANDBOX/unit/mytool; printf '#!/bin/sh\n' >"$tool"; chmod +x "$tool"
   p=$(spawn 'exec -a htop sleep 30');                 check "a TUI runs again" eq "$(terminal_command "$p" | join)" "htop 30"; kill "$p" 2>/dev/null
   p=$(spawn 'exec -a claude sleep 30');               check "Claude Code continues its conversation" eq "$(terminal_command "$p" | join)" "claude --continue"; kill "$p" 2>/dev/null
@@ -57,7 +57,18 @@ echo "helpers"
   p=$(spawn "exec -a python3 tail $tool -f");         check "an interpreter runs the script itself" eq "$(terminal_command "$p" | join)" "$tool -f"; kill "$p" 2>/dev/null
   p=$(spawn 'exec -a bash sleep 30');                 check "a nested shell is just a prompt" eq "$(terminal_command "$p" | head -c 4)" "bash"; kill "$p" 2>/dev/null
   p=$(spawn 'sleep 30 | (exec -a "/opt/App --flag --other" cat)'); c=$(pgrep -P "$p" -x cat)
-  check "a one-string command line is split" eq "$(proc_argv "$c" | tail -n 2 | join)" "--flag --other"; pkill -P "$p"; kill "$p" 2>/dev/null
+  check "a one-string command line is split" eq "$(proc_argv "$c" | tr '\0' '\n' | tail -n 2 | join)" "--flag --other"; pkill -P "$p"; kill "$p" 2>/dev/null
+  nul() { tr '\0' ' ' | sed 's/ $//'; }
+  # A launcher (like hermes) that execs "python3 -I -c '<multi-line code>' args":
+  # bash recorded the typed command in "_", so that is what comes back.
+  code=$'import time\ntime.sleep(30)'
+  p=$(spawn "exec env _=$tool python3 -I -c '$code' --profile work")
+  check "a launcher running inline code comes back as the typed command" eq "$(terminal_command "$p" | nul)" "$tool --profile work"; kill "$p" 2>/dev/null
+  p=$(spawn "exec env _=/nonexistent python3 -I -c '$code'")
+  check "inline code with no typed command is not run again" eq "$(terminal_command "$p")" ""; kill "$p" 2>/dev/null
+  p=$(spawn "exec -a vim python3 -c 'import time; time.sleep(30)' $'two\nlines'")
+  check "(a live process with a multi-line argument)" kill -0 "$p"
+  check "multi-line arguments are never run again" eq "$(terminal_command "$p")" ""; kill "$p" 2>/dev/null
   printf '%s\n' 'command:^btop$' >>"$XDG_CONFIG_HOME/omarchy-session-restore/skip"; load_skips
   p=$(spawn 'exec -a btop sleep 30');                 check "user skip by command" eq "$(terminal_command "$p")" ""; kill "$p" 2>/dev/null
 

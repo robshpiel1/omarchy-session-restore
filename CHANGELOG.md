@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.3.2
+
+- Fixed: a terminal running `hermes` reopened at a prompt. Its launcher runs
+  `python3 -I -c '<multi-line code>'`, and the code's line breaks split the
+  saved command apart. Commands whose launcher runs inline code now come back
+  as the command that was typed (bash records it for every program it starts).
+  Command lines are now passed around NUL-separated, so arguments with line
+  breaks stay whole, and a command line that holds code or other multi-line
+  text is never run again.
+
 ## 0.3.1
 
 - `omarchy-session-restore menu add|remove` adds or removes the

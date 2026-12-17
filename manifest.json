@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.robshpiel1.session-restore",
   "name": "Session Restore",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "author": "Rob Santoro",
   "license": "MIT",
   "description": "Reopens your apps on the workspaces you left them on when you log back in, like the Mac does after a restart. Terminals come back running what they were running.",

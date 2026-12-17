@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="0.3.0"
+VERSION="0.3.1"
 NAME="omarchy-session-restore"
 TOGGLE="session-restore"
 
@@ -726,6 +726,68 @@ cmd_stop() {
   return 0
 }
 
+# ------------------------------------------------------------------- menu ----
+
+MENU_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/extensions/omarchy-menu.jsonc"
+MENU_BEGIN="// >>> $NAME"
+MENU_END="// <<< $NAME"
+
+# The "Reopen Windows at Login" row under Trigger > Toggle in the Omarchy menu.
+# It lives in your own menu file and calls only Omarchy's toggle commands, so it
+# works however this was installed (plugin or install script).
+menu_row() {
+  local on='omarchy-notification-send -g 󰑓 "Reopen windows at login: on" "Your apps will come back on their workspaces after a restart"'
+  local off='omarchy-notification-send -g 󰑓 "Reopen windows at login: off" "You will start with an empty desktop"'
+  jq -cn --arg toggle "$TOGGLE" --arg on "$on" --arg off "$off" '{
+    icon: "󰑓",
+    label: "Reopen Windows at Login",
+    description: "Reopen your apps on their workspaces after a restart",
+    checked: ("omarchy-toggle-enabled " + $toggle),
+    action: ("omarchy-toggle " + $toggle + "; if omarchy-toggle-enabled " + $toggle + "; then " + $on + "; else " + $off + "; fi")
+  }'
+}
+
+menu_remove() {
+  [[ -f $MENU_FILE ]] && grep -qF -- "$MENU_BEGIN" "$MENU_FILE" || return 0
+  awk -v b="$MENU_BEGIN" -v e="$MENU_END" '
+    index($0, b) == 1 { skip = 1 }
+    !skip { print }
+    index($0, e) == 1 { skip = 0 }
+  ' "$MENU_FILE" >"$MENU_FILE.tmp" && mv "$MENU_FILE.tmp" "$MENU_FILE"
+}
+
+cmd_menu() {
+  case ${1:-} in
+    add)
+      mkdir -p "$(dirname "$MENU_FILE")"
+      [[ -f $MENU_FILE ]] || printf '{\n}\n' >"$MENU_FILE"
+      cp "$MENU_FILE" "$MENU_FILE.bak.$NAME.$(date +%s)"
+      menu_remove
+      # Insert before the object's closing brace (the last line that is just "}").
+      # The row goes through the environment: awk -v would unescape its \" quotes.
+      OSR_ROW="  \"trigger.toggle.$TOGGLE\": $(menu_row)," \
+      awk -v b="$MENU_BEGIN" -v e="$MENU_END" '
+        { lines[NR] = $0 }
+        END {
+          for (i = NR; i > 0; i--) if (lines[i] ~ /^[[:space:]]*}[[:space:]]*$/) { last = i; break }
+          for (i = 1; i <= NR; i++) {
+            if (i == last) { print b; print ENVIRON["OSR_ROW"]; print e }
+            print lines[i]
+          }
+        }' "$MENU_FILE" >"$MENU_FILE.tmp" && mv "$MENU_FILE.tmp" "$MENU_FILE"
+      echo "Added \"Reopen Windows at Login\" to the Omarchy menu (Trigger > Toggle)"
+      ;;
+    remove)
+      if grep -qF -- "$MENU_BEGIN" "$MENU_FILE" 2>/dev/null; then
+        cp "$MENU_FILE" "$MENU_FILE.bak.$NAME.$(date +%s)"
+        menu_remove
+        echo "Removed \"Reopen Windows at Login\" from the Omarchy menu"
+      fi
+      ;;
+    *) die "usage: $NAME menu add|remove" ;;
+  esac
+}
+
 # ----------------------------------------------------------------- status ----
 
 cmd_status() {
@@ -769,6 +831,7 @@ Usage: $NAME <command>
   save              Save the current windows now
   restore [file]    Reopen the saved session now (add --dry-run to only show commands)
   history           List older saved sessions, to restore one by hand
+  menu add|remove   Add or remove "Reopen Windows at Login" in the Omarchy menu
   start             Restore (once per login, if on) and start watching
   stop              Stop watching (saved sessions are kept)
   watch             Keep the saved session up to date as windows change
@@ -799,6 +862,7 @@ main() {
   case ${1:-} in
     start) cmd_start ;;
     stop) cmd_stop ;;
+    menu) shift; cmd_menu "$@" ;;
     watch) cmd_watch ;;
     save) cmd_save --force ;;
     restore) shift; cmd_restore "$@" ;;

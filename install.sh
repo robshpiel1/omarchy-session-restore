@@ -15,11 +15,8 @@ BIN="$BIN_DIR/$NAME"
 CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}"
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/$NAME"
 AUTOSTART="$CONFIG_DIR/hypr/autostart.lua"
-MENU="$CONFIG_DIR/omarchy/extensions/omarchy-menu.jsonc"
 BEGIN="-- >>> $NAME"
 END="-- <<< $NAME"
-MENU_BEGIN="// >>> $NAME"
-MENU_END="// <<< $NAME"
 
 link=0
 for arg in "$@"; do
@@ -88,27 +85,7 @@ EOF
 
 # --- menu row ----------------------------------------------------------------
 step "Adding \"Reopen Windows at Login\" to the Omarchy menu (Trigger > Toggle)"
-mkdir -p "$(dirname "$MENU")"
-[[ -f $MENU ]] || printf '{\n}\n' >"$MENU"
-backup "$MENU"
-strip_block "$MENU" "$MENU_BEGIN" "$MENU_END"
-row=$(jq -cn --arg bin "$BIN" '{
-  icon: "󰑓",
-  label: "Reopen Windows at Login",
-  description: "Reopen your apps on their workspaces after a restart",
-  checked: "omarchy-toggle-enabled session-restore",
-  action: ($bin + " toggle")
-}')
-# Insert before the object's closing brace (the last line that is just "}").
-awk -v b="$MENU_BEGIN" -v e="$MENU_END" -v row="  \"trigger.toggle.session-restore\": $row," '
-  { lines[NR] = $0 }
-  END {
-    for (i = NR; i > 0; i--) if (lines[i] ~ /^[[:space:]]*}[[:space:]]*$/) { last = i; break }
-    for (i = 1; i <= NR; i++) {
-      if (i == last) { print b; print row; print e }
-      print lines[i]
-    }
-  }' "$MENU" >"$MENU.tmp" && mv "$MENU.tmp" "$MENU"
+"$BIN" menu add >/dev/null
 
 # --- default: on -------------------------------------------------------------
 if [[ ! -d $STATE_DIR ]]; then

@@ -18,8 +18,8 @@ logging back in"**: restart, log in, and your desktop is back the way it was.
 
 ## Install
 
-Pick **one** of the two ways. Don't use both: if you installed with
-`install.sh` before, run `./uninstall.sh` first (your saved sessions are kept).
+Pick **one** of the two ways. Don't use both. To switch from the install
+script to the plugin, see [Switching to the plugin](#switching-from-the-install-script-to-the-plugin).
 
 ### As an Omarchy plugin (recommended)
 
@@ -30,6 +30,15 @@ omarchy plugin add https://github.com/robshpiel1/omarchy-session-restore.git --e
 That's all. The plugin runs as a background service inside the Omarchy shell.
 It changes none of your config files, and it starts saving your windows right
 away. The first time it runs, it turns reopening at login **on**.
+
+Optionally, add an on/off row to the Omarchy menu (**Trigger › Toggle ›
+Reopen Windows at Login**). This adds one marked entry to your own
+`~/.config/omarchy/extensions/omarchy-menu.jsonc`, and `menu remove` takes it
+out again:
+
+```bash
+~/.config/omarchy/plugins/io.github.robshpiel1.session-restore/bin/omarchy-session-restore menu add
+```
 
 Omarchy warns that plugins run unsandboxed. This one runs only its bundled
 script, `bin/omarchy-session-restore`, which you can read in full. See
@@ -60,7 +69,7 @@ Running `./install.sh` again upgrades the installed copy and leaves your on/off 
 
 | Where | How |
 |---|---|
-| Omarchy menu (install-script version) | **Trigger › Toggle › Reopen Windows at Login** (✓ when on) |
+| Omarchy menu | **Trigger › Toggle › Reopen Windows at Login** (✓ when on). Added by the install script, or for the plugin by `menu add` (above) |
 | Omarchy CLI | `omarchy toggle session-restore` (or `... on` / `... off`) |
 | This tool | `omarchy-session-restore on`, `off` or `toggle` (as a plugin: `~/.config/omarchy/plugins/io.github.robshpiel1.session-restore/bin/omarchy-session-restore`) |
 
@@ -208,12 +217,28 @@ rm -f ~/.local/state/omarchy/toggles/session-restore
 rm -rf ~/.local/state/omarchy-session-restore ~/.config/omarchy-session-restore
 ```
 
+If you added the menu row, remove it first:
+`~/.config/omarchy/plugins/io.github.robshpiel1.session-restore/bin/omarchy-session-restore menu remove`.
+
 **Install script:**
 
 ```bash
-./uninstall.sh            # keeps saved sessions and your skip list
+./uninstall.sh            # keeps saved sessions, your skip list and the on/off setting
 ./uninstall.sh --purge    # removes those too
 ```
+
+### Switching from the install script to the plugin
+
+Your saved sessions, skip list and on/off setting carry over:
+
+```bash
+cd omarchy-session-restore && ./uninstall.sh
+omarchy plugin add https://github.com/robshpiel1/omarchy-session-restore.git --enable
+~/.config/omarchy/plugins/io.github.robshpiel1.session-restore/bin/omarchy-session-restore menu add
+```
+
+The last line puts the menu row back. The install script's row is removed by
+`uninstall.sh`, because it called the command that `uninstall.sh` deletes.
 
 ## What it runs and writes
 

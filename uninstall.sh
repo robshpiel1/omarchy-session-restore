@@ -1,8 +1,9 @@
 #!/bin/bash
 #
-# Remove omarchy-session-restore: the command, the login hook, the menu row and
-# the on/off flag. Saved sessions and your skip list are kept unless you pass
-# --purge.
+# Remove the install-script version of omarchy-session-restore: the command,
+# the login hook and the menu row. Saved sessions, your skip list and the on/off
+# setting are kept (so switching to the plugin carries on where this left off)
+# unless you pass --purge.
 
 set -euo pipefail
 
@@ -39,14 +40,15 @@ step "Removing the login hook and menu row"
 strip_block "$AUTOSTART" "-- >>> $NAME" "-- <<< $NAME"
 strip_block "$MENU" "// >>> $NAME" "// <<< $NAME"
 
-step "Removing the command and the on/off flag"
+step "Removing the command"
 rm -f "$HOME/.local/bin/$NAME"
-rm -f "$HOME/.local/state/omarchy/toggles/session-restore"
 
 if (( purge )); then
-  step "Deleting saved sessions and settings"
+  step "Deleting saved sessions, settings and the on/off setting"
   rm -rf "${STATE_DIR:?}" "${CONFIG_DIR:?}/$NAME"
+  rm -f "$HOME/.local/state/omarchy/toggles/session-restore"
 else
-  echo "Kept your saved sessions ($STATE_DIR) and skip list ($CONFIG_DIR/$NAME). Use --purge to delete them."
+  echo "Kept your saved sessions ($STATE_DIR), skip list ($CONFIG_DIR/$NAME) and on/off setting,"
+  echo "so switching to the plugin picks up where this left off. Use --purge to delete them."
 fi
 echo "Uninstalled."

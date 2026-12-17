@@ -2,7 +2,9 @@
 #
 # One pattern per line (extended regular expression), matched against the
 # window class. Find an app's class with:  hyprctl clients | grep class
-# Prefix a line with "workspace:" to skip everything on a workspace instead.
+# Prefix a line with "workspace:" to skip everything on a workspace instead,
+# or with "command:" to never start that program again inside a reopened
+# terminal (the terminal itself still reopens, in the same folder).
 #
 # Built in, and always skipped: Omarchy shell surfaces, file pickers and
 # portal dialogs, password prompts, screen-share pickers, the webcam overlay,
@@ -13,3 +15,4 @@
 # ^org\.gnome\.Calculator$
 # ^brave-x\.com__-Default$        # the X web app
 # workspace:^special:scratchpad$
+# command:^ssh$

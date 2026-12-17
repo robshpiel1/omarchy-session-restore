@@ -5,8 +5,9 @@ Reopen your apps, on the workspaces you left them on, when you log back in to
 logging back in"**: restart, log in, and your desktop is back the way it was.
 
 - Remembers every window and its workspace while you work, quietly in the background
-- Reopens them at login without making your screen jump around, then returns you to the workspace you were on
-- Reopens terminals in the folder they were in, and web apps (X, iCloud, ...) as web apps
+- Reopens each window straight onto its own workspace, in its old place in the layout, with nothing moving around on screen, then returns you to the workspace you were on
+- Brings back what was running in your terminals (btop, htop, Claude Code, ...) in the folder it was running in
+- Reopens web apps (X, iCloud, ...) as web apps, and the browser with its tabs (see [Browser tabs](#browser-tabs))
 - Has an on/off switch, both in the Omarchy menu and on the command line
 - Doesn't change anything Omarchy owns: it installs into your home folder and uninstalls cleanly
 
@@ -65,6 +66,7 @@ pattern per line. Find a class with `hyprctl clients | grep class`.
 ^steam$
 ^brave-x\.com__-Default$          # just the X web app
 workspace:^special:scratchpad$    # everything on a workspace
+command:^ssh$                     # reopen the terminal, but don't reconnect
 ```
 
 Built in, and always skipped: Omarchy shell surfaces, file pickers and other
@@ -81,10 +83,10 @@ holds the class, title, workspace, and the command that reopens it:
 
 | Window | Reopened with |
 |---|---|
-| Terminal (foot, Alacritty, kitty, Ghostty, WezTerm) | the same terminal, in the folder its shell was in |
+| Terminal (foot, Alacritty, kitty, Ghostty, WezTerm) | the same terminal, in the same folder, running the program that was running in it (see below) |
 | Chromium-family web app (`brave-x.com__-Default`) | `omarchy-launch-webapp https://x.com/` |
 | Browser window | `omarchy-launch-browser` |
-| App with a desktop entry | `uwsm-app -- <entry>.desktop` |
+| App with a launcher (desktop entry) | `uwsm-app -- <entry>.desktop` |
 | Anything else | its original command line, through `uwsm-app` |
 
 When a session ends, every app closes before the machine goes down. The watcher
@@ -94,27 +96,68 @@ save while the login restore is still running. The previous 20 saved sessions
 are kept in `history/` in case you need one back.
 
 **Restoring.** At login (if it's on), it waits for the desktop and Omarchy's
-background browser to start. It then launches each app once and matches the
-windows that appear to the saved ones, working out each new window's launch
-command the same way a save does. Each window is moved, without following it,
-to its saved workspace. If an app still has saved windows left (two terminals
-in the same folder, say), it's launched again. Apps that reopen several windows
-on their own, like VS Code, get each window placed. Finally, you're returned to
-the workspace you were on.
+background browser to start, then opens every window **directly on its saved
+workspace**, in the background: nothing opens on the screen you're looking at
+and then moves. Apps it starts itself carry a Hyprland launch rule naming their
+workspace. Apps that hand the launch to a process that's already running (the
+browser, Slack, VS Code) get a temporary window rule for their class instead,
+removed as soon as their window appears.
+
+On each workspace, windows open one at a time in the order they were saved
+(left to right, top to bottom), so the tiling layout puts each one back where
+it was: left half, top right, bottom right. Hyprland's tiling splits the window
+under the mouse pointer to make room, so just before each window opens the
+pointer is placed over where that window used to be; it goes back to where
+you left it when the restore is done. Different workspaces fill in at the
+same time. An app that doesn't show a window within 30 seconds is reported in
+the "Session restored" notification and isn't tried again. Web apps and the
+browser wait for the network first, so they don't open to a blank page.
+Finally, you're returned to the workspace you were on.
+
+### Programs running in terminals
+
+When it saves a terminal, it also records the program the terminal's shell was
+running and that program's folder. At login it reopens the terminal running
+that program inside your normal interactive shell, and when you quit the
+program you're back at a prompt, as before.
+
+- `claude` comes back as `claude --continue`, which picks up the conversation
+  you had in that folder.
+- A script started through an interpreter (`python3 /path/to/tool`) comes back
+  as the script itself.
+- Commands that change the system or your files, or ask for a password, are
+  never run again by themselves: `sudo`, `su`, `rm`, `mv`, `cp`, `dd`,
+  `rsync`, package managers (`pacman`, `yay`, `npm`, `pip`, `cargo`, ...),
+  build tools (`make`, ...), `git`, `docker`, `systemctl`, power commands,
+  and `omarchy` commands. Their terminal still reopens in the same folder.
+  Add your own with a `command:` line in the skip list (below).
 
 ## Limits
 
 This brings back *apps and where they were*. What's inside them is up to each
 app, just as on the Mac:
 
-- **Browser tabs:** Omarchy keeps the browser running in the background, so a
-  restored browser window opens a new tab. Web apps come back as they were.
+- **Browser tabs:** see [Browser tabs](#browser-tabs) below. Web apps come back
+  as they were.
 - **VS Code, Slack and most Electron apps** reopen their own folders, channels
   and documents.
-- **Terminals** reopen in the right folder, but whatever was running inside them
-  (an SSH session, an editor) doesn't restart.
-- Windows return to the right workspace, but the order of tiled windows within
-  a workspace may differ, and floating size and position aren't restored yet.
+- **Terminal programs** start again, but fresh: an editor reopens without its
+  unsaved changes, and `htop` starts from its first screen.
+- Tiled windows come back in their saved order, which rebuilds the usual
+  layouts. Split sizes you dragged by hand, and the size and position of
+  floating windows, aren't restored yet.
+
+### Browser tabs
+
+Omarchy keeps your browser running hidden in the background so it opens
+instantly. Brave, Chrome and Chromium bring your tabs back when that hidden
+browser opens its first window, **but only if the browser's own setting asks
+for it**. Turn it on once:
+
+- **Brave:** Settings › Get started › *On startup* › **Continue where you left off**
+- **Chrome / Chromium:** Settings › On startup › **Continue where you left off**
+
+With it on, the restored browser window comes back with the tabs you had open.
 
 ## Files
 

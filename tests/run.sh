@@ -45,6 +45,30 @@ echo "helpers"
   check "user skip by class" should_skip steam 1
   check "user skip by workspace" should_skip foot 7
   check "ordinary windows are kept" not should_skip slack 2
+
+  # Programs running in a terminal: stand-in processes with the right names.
+  spawn() { bash -c "$1" >/dev/null 2>&1 & sleep 0.2; echo $!; }
+  join() { tr '\n' ' ' | sed 's/ $//'; }
+  tool=$SANDBOX/unit/mytool; printf '#!/bin/sh\n' >"$tool"; chmod +x "$tool"
+  p=$(spawn 'exec -a htop sleep 30');                 check "a TUI runs again" eq "$(terminal_command "$p" | join)" "htop 30"; kill "$p"
+  p=$(spawn 'exec -a claude sleep 30');               check "Claude Code continues its conversation" eq "$(terminal_command "$p" | join)" "claude --continue"; kill "$p"
+  p=$(spawn 'exec -a sudo sleep 30');                 check "sudo never runs again" eq "$(terminal_command "$p")" ""; kill "$p"
+  p=$(spawn 'exec -a git sleep 30');                  check "git never runs again" eq "$(terminal_command "$p")" ""; kill "$p"
+  p=$(spawn "exec -a python3 tail $tool -f");         check "an interpreter runs the script itself" eq "$(terminal_command "$p" | join)" "$tool -f"; kill "$p"
+  p=$(spawn 'exec -a bash sleep 30');                 check "a nested shell is just a prompt" eq "$(terminal_command "$p" | head -c 4)" "bash"; kill "$p"
+  p=$(spawn 'sleep 30 | (exec -a "/opt/App --flag --other" cat)'); c=$(pgrep -P "$p" -x cat)
+  check "a one-string command line is split" eq "$(proc_argv "$c" | tail -n 2 | join)" "--flag --other"; pkill -P "$p"; kill "$p" 2>/dev/null
+  printf '%s\n' 'command:^btop$' >>"$XDG_CONFIG_HOME/omarchy-session-restore/skip"; load_skips
+  p=$(spawn 'exec -a btop sleep 30');                 check "user skip by command" eq "$(terminal_command "$p")" ""; kill "$p"
+
+  # Launchers.
+  export XDG_DATA_HOME=$SANDBOX/unit/.local/share XDG_DATA_DIRS=$SANDBOX/unit/none
+  mkdir -p "$XDG_DATA_HOME/applications"
+  printf '[Desktop Entry]\nName=iCloud\nExec=omarchy-launch-webapp "https://icloud.com"\n' >"$XDG_DATA_HOME/applications/iCloud.desktop"
+  printf '[Desktop Entry]\nName=Hermes\nExec=hermes-desktop %%U\nStartupWMClass=Hermes\n' >"$XDG_DATA_HOME/applications/hermes-desktop.desktop"
+  check "web app URL comes from its launcher" eq "$(webapp_url 'icloud.com__')" "https://icloud.com"
+  check "reverse-DNS class finds its launcher" eq "$(desktop_entry_for_class com.nousresearch.hermes)" "hermes-desktop.desktop"
+  check "unknown apps have no launcher" not desktop_entry_for_class com.example.nothing
   exit $((fail > 0))
 ) || fail=$((fail + 1))
 

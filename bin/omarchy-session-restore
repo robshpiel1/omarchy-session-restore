@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="0.1.0"
+VERSION="0.2.0"
 NAME="omarchy-session-restore"
 TOGGLE="session-restore"
 
@@ -26,8 +26,8 @@ LOCK_FILE="$RUNTIME_DIR/watch.lock"
 HISTORY_KEEP=${OSR_HISTORY_KEEP:-20}     # old snapshots to keep
 SAVE_DEBOUNCE=${OSR_SAVE_DEBOUNCE:-3}    # seconds of quiet after a window event
 SAVE_INTERVAL=${OSR_SAVE_INTERVAL:-60}   # periodic save (catches terminal cwd changes)
-RESTORE_TIMEOUT=${OSR_RESTORE_TIMEOUT:-45}
-RELAUNCH_AFTER=${OSR_RELAUNCH_AFTER:-8}  # seconds before launching an app again for extra windows
+RESTORE_TIMEOUT=${OSR_RESTORE_TIMEOUT:-120}  # the whole restore
+WINDOW_TIMEOUT=${OSR_WINDOW_TIMEOUT:-30}     # one app to show its window
 
 # Windows that are never saved. Match the window class (extended regex). Users
 # add their own in ~/.config/omarchy-session-restore/skip.
@@ -75,28 +75,30 @@ need_hyprland() {
 
 skip_patterns() {
   local kind=$1 line
-  if [[ $kind == class ]]; then
-    printf '%s\n' "${BUILTIN_SKIP_CLASSES[@]}"
-  else
-    printf '%s\n' "${BUILTIN_SKIP_WORKSPACES[@]}"
-  fi
+  case $kind in
+    class) printf '%s\n' "${BUILTIN_SKIP_CLASSES[@]}" ;;
+    workspace) printf '%s\n' "${BUILTIN_SKIP_WORKSPACES[@]}" ;;
+    command) printf '%s\n' "${BUILTIN_SKIP_COMMANDS[@]}" ;;
+  esac
   [[ -f $SKIP_FILE ]] || return 0
   while IFS= read -r line || [[ -n $line ]]; do
     line="${line%%#*}"
     line="${line#"${line%%[![:space:]]*}"}"
     line="${line%"${line##*[![:space:]]}"}"
     [[ -z $line ]] && continue
-    if [[ $kind == workspace ]]; then
-      [[ $line == workspace:* ]] && printf '%s\n' "${line#workspace:}"
-    else
-      [[ $line != workspace:* ]] && printf '%s\n' "${line#class:}"
-    fi
+    case $kind:$line in
+      workspace:workspace:*) printf '%s\n' "${line#workspace:}" ;;
+      command:command:*) printf '%s\n' "${line#command:}" ;;
+      class:workspace:* | class:command:*) ;;
+      class:*) printf '%s\n' "${line#class:}" ;;
+    esac
   done <"$SKIP_FILE"
 }
 
 load_skips() {
   mapfile -t SKIP_CLASS < <(skip_patterns class)
   mapfile -t SKIP_WS < <(skip_patterns workspace)
+  mapfile -t SKIP_COMMANDS < <(skip_patterns command)
 }
 
 should_skip() {
@@ -106,55 +108,159 @@ should_skip() {
   return 1
 }
 
-# The directory the shell inside a terminal window is in.
-terminal_cwd() {
-  local pid=$1 child dir
-  child=$(pgrep -P "$pid" 2>/dev/null | head -n1)
-  for p in $child $pid; do
-    dir=$(readlink "/proc/$p/cwd" 2>/dev/null) && [[ -d $dir ]] && { printf '%s' "$dir"; return; }
-  done
+# Commands found running in a terminal that are never started again at login:
+# anything that changes the system or files, or asks for a password. The
+# terminal still reopens, in the same folder. Add your own with "command:" lines
+# in the skip file.
+BUILTIN_SKIP_COMMANDS=(
+  '^(sudo|su|doas|pkexec|run0|passwd)$'
+  '^(rm|mv|cp|dd|rsync|scp|sftp|shred|truncate|mkfs.*|fdisk|parted|wipefs|mount|umount)$'
+  '^(pacman|yay|paru|makepkg|apt|apt-get|dnf|flatpak|snap|pip|pip3|pipx|uv|npm|npx|pnpm|yarn|bun|cargo|go|make|cmake|ninja)$'
+  '^(git|gh|docker|podman|kubectl|terraform)$'
+  '^(shutdown|reboot|poweroff|halt|systemctl|loginctl|uwsm|hyprctl|kill|pkill|killall)$'
+  '^omarchy'
+)
+SHELLS='^(bash|zsh|fish|sh|dash|nu|elvish|xonsh)$'
+INTERPRETERS='^(python[0-9.]*|node|bun|deno|ruby|perl|sh|bash|zsh|dash)$'
+
+# The shell running inside a terminal window (its first child process).
+terminal_shell() {
+  pgrep -oP "$1" 2>/dev/null
+}
+
+# The program the shell is running, if any: the shell's oldest child.
+terminal_job() {
+  local shell
+  shell=$(terminal_shell "$1") || return 1
+  pgrep -oP "$shell" 2>/dev/null
+}
+
+proc_argv() {
+  local pid=$1 exe rest
+  local -a argv
+  mapfile -d '' -t argv <"/proc/$pid/cmdline" 2>/dev/null || return 1
+  (( ${#argv[@]} )) || return 1
+  # Some apps (Electron) rewrite their command line into one string with spaces.
+  if (( ${#argv[@]} == 1 )) && [[ ${argv[0]} == *' '* && ! -e ${argv[0]} ]]; then
+    exe=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
+    rest=${argv[0]#"$exe"}
+    read -ra argv <<<"$rest"
+    argv=("$exe" "${argv[@]}")
+  fi
+  printf '%s\n' "${argv[@]}"
+}
+
+# What to run in a reopened terminal so the program that was running in it
+# comes back. Prints nothing when the terminal was at a prompt, or when the
+# program is one that shouldn't run again by itself.
+terminal_command() {
+  local job=$1 base p
+  local -a argv
+  mapfile -t argv < <(proc_argv "$job") || return 0
+  (( ${#argv[@]} )) || return 0
+
+  # "python3 /path/to/tool": run the tool itself.
+  base=${argv[0]##*/}
+  if [[ $base =~ $INTERPRETERS ]] && (( ${#argv[@]} > 1 )) && [[ ${argv[1]} != -* && -f ${argv[1]} ]]; then
+    argv=("${argv[@]:1}")
+    base=${argv[0]##*/}
+  fi
+  # A plain nested shell is just a prompt.
+  [[ $base =~ $SHELLS ]] && (( ${#argv[@]} == 1 )) && return 0
+  # A full path to something that is also on PATH reads better by name.
+  if [[ ${argv[0]} == /* ]] && [[ $(command -v "$base" 2>/dev/null) -ef ${argv[0]} ]]; then
+    argv[0]=$base
+  fi
+
+  for p in "${SKIP_COMMANDS[@]}"; do [[ $base =~ $p ]] && return 0; done
+
+  # Claude Code picks the conversation back up instead of starting a new one.
+  if [[ $base == claude ]]; then
+    argv=(claude --continue)
+  fi
+  printf '%s\n' "${argv[@]}"
+}
+
+# The directory a process is in, or $HOME.
+proc_cwd() {
+  local dir
+  dir=$(readlink "/proc/$1/cwd" 2>/dev/null) && [[ -d $dir ]] && { printf '%s' "$dir"; return; }
   printf '%s' "$HOME"
 }
 
 # Chromium names a web app window <browser>-<host><path, "/" as "__">-<profile>,
 # e.g. brave-x.com__-Default or brave-app.slack.com__client-Default.
 webapp_url() {
-  local middle=$1
+  local middle=$1 url key
   [[ $middle =~ ^[a-p]{32}$ ]] && return 1   # installed PWA id, not a URL
+  # Prefer the exact URL from the web app's own launcher (omarchy webapp install).
+  while IFS= read -r url; do
+    key=${url#*://}
+    [[ $key == */* ]] || key+=/
+    key=${key%%[?#]*}
+    if [[ ${key//\//__} == "$middle" ]]; then
+      printf '%s' "$url"
+      return 0
+    fi
+  done < <(desktop_dirs | while IFS= read -r dir; do
+             grep -h '^Exec=omarchy-launch-webapp ' "$dir"/applications/*.desktop 2>/dev/null
+           done | sed -E 's/^Exec=omarchy-launch-webapp +//; s/^"([^"]*)".*/\1/; s/ .*//')
   printf 'https://%s' "${middle//__//}"
 }
 
-desktop_entry_for_class() {
-  local class=$1 dir file lc
-  lc=${class,,}
+desktop_dirs() {
   local -a dirs
   IFS=: read -ra dirs <<<"${XDG_DATA_HOME:-$HOME/.local/share}:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-  for dir in "${dirs[@]}"; do
-    for file in "$dir/applications/$class.desktop" "$dir/applications/$lc.desktop"; do
-      [[ -f $file ]] && { basename "$file"; return 0; }
+  printf '%s\n' "${dirs[@]}"
+}
+
+desktop_entry_for_class() {
+  local class=$1 dir file name
+  local -a dirs candidates=("$class")
+  mapfile -t dirs < <(desktop_dirs)
+  # Reverse-DNS classes (com.nousresearch.hermes) often have an entry under the
+  # last part only (Hermes).
+  [[ $class == *.*.* ]] && candidates+=("${class##*.}")
+  for name in "${candidates[@]}"; do
+    for dir in "${dirs[@]}"; do
+      for file in "$dir/applications/$name.desktop" "$dir/applications/${name,,}.desktop"; do
+        [[ -f $file ]] && { basename "$file"; return 0; }
+      done
     done
-  done
-  for dir in "${dirs[@]}"; do
-    [[ -d $dir/applications ]] || continue
-    file=$(grep -lix "StartupWMClass=$class" "$dir"/applications/*.desktop 2>/dev/null | head -n1)
-    [[ -n $file ]] && { basename "$file"; return 0; }
+    for dir in "${dirs[@]}"; do
+      [[ -d $dir/applications ]] || continue
+      file=$(grep -lix "StartupWMClass=$name" "$dir"/applications/*.desktop 2>/dev/null | head -n1)
+      [[ -n $file ]] && { basename "$file"; return 0; }
+    done
   done
   return 1
 }
 
 # Print the command (one argument per line) that reopens a window.
 resolve_launch() {
-  local class=$1 pid=$2 cwd entry url exe
-  local -a argv=()
+  local class=$1 pid=$2 cwd entry url exe shell job=""
+  local -a argv=() cmd=() run=()
 
   if [[ $class =~ $TERMINAL_CLASSES ]]; then
-    cwd=$(terminal_cwd "$pid")
+    shell=$(terminal_shell "$pid") || shell=$pid
+    cwd=$(proc_cwd "$shell")
+    if job=$(terminal_job "$pid"); then
+      mapfile -t cmd < <(terminal_command "$job")
+    fi
+    if (( ${#cmd[@]} )); then
+      # Run it in an interactive shell (so PATH and aliases are the usual ones),
+      # and leave that shell open when it exits, as it was before.
+      local sh
+      sh=$(readlink "/proc/$shell/exe" 2>/dev/null) || sh=${SHELL:-/bin/bash}
+      sh=${sh##*/}
+      run=("$sh" -ic "$(printf '%q ' "${cmd[@]}"); exec $sh")
+    fi
     case $class in
-      foot | footclient)        argv=(uwsm-app -- foot "--working-directory=$cwd") ;;
-      Alacritty)                argv=(uwsm-app -- alacritty --working-directory "$cwd") ;;
-      kitty)                    argv=(uwsm-app -- kitty --directory "$cwd") ;;
-      com.mitchellh.ghostty)    argv=(uwsm-app -- ghostty "--working-directory=$cwd") ;;
-      org.wezfurlong.wezterm)   argv=(uwsm-app -- wezterm start --cwd "$cwd") ;;
+      foot | footclient)      argv=(uwsm-app -- foot "--working-directory=$cwd"); (( ${#run[@]} )) && argv+=(-- "${run[@]}") ;;
+      Alacritty)              argv=(uwsm-app -- alacritty --working-directory "$cwd"); (( ${#run[@]} )) && argv+=(-e "${run[@]}") ;;
+      kitty)                  argv=(uwsm-app -- kitty --directory "$cwd"); (( ${#run[@]} )) && argv+=("${run[@]}") ;;
+      com.mitchellh.ghostty)  argv=(uwsm-app -- ghostty "--working-directory=$cwd"); (( ${#run[@]} )) && argv+=(-e "${run[@]}") ;;
+      org.wezfurlong.wezterm) argv=(uwsm-app -- wezterm start --cwd "$cwd"); (( ${#run[@]} )) && argv+=(-- "${run[@]}") ;;
     esac
   elif [[ $class =~ $WEBAPP_CLASS ]]; then
     if url=$(webapp_url "${BASH_REMATCH[2]}"); then
@@ -168,11 +274,18 @@ resolve_launch() {
   elif entry=$(desktop_entry_for_class "$class"); then
     argv=(uwsm-app -- "$entry")
   else
-    mapfile -t argv < <(tr '\0' '\n' <"/proc/$pid/cmdline" 2>/dev/null)
+    mapfile -t argv < <(proc_argv "$pid")
     [[ ${#argv[@]} -gt 0 && -n ${argv[0]} ]] || return 1
     argv=(uwsm-app -- "${argv[@]}")
   fi
   printf '%s\n' "${argv[@]}"
+}
+
+# The program running in a terminal window, for display ("btop", "claude").
+terminal_label() {
+  local job
+  job=$(terminal_job "$1") || return 0
+  terminal_command "$job" | head -n1 | sed 's|.*/||'
 }
 
 shutting_down() {
@@ -195,13 +308,16 @@ snapshot_json() {
 
   # One compact JSON object per line (titles may hold quotes, tabs or backslashes,
   # so they never pass through a tab-separated field).
-  local windows="[]" line launch
+  local windows="[]" line launch program
   while IFS= read -r line; do
     class=$(jq -r .class <<<"$line"); pid=$(jq -r .pid <<<"$line"); ws=$(jq -r .workspace <<<"$line")
     should_skip "$class" "$ws" && continue
     launch=$(resolve_launch "$class" "$pid" | jq -R . | jq -sc .) || continue
     [[ $launch == "[]" ]] && continue
-    windows=$(jq -c --argjson w "$line" --argjson l "$launch" '. + [($w | del(.pid)) + {launch: $l}]' <<<"$windows")
+    program=""
+    [[ $class =~ $TERMINAL_CLASSES ]] && program=$(terminal_label "$pid")
+    windows=$(jq -c --argjson w "$line" --argjson l "$launch" --arg p "$program" \
+      '. + [($w | del(.pid)) + {launch: $l} + (if $p == "" then {} else {program: $p} end)]' <<<"$windows")
   done < <(jq -c '
       sort_by(.workspace.id, .at[0], .at[1])[]
       | select(.mapped and (.hidden | not))
@@ -230,12 +346,16 @@ cmd_save() {
   local snap
   snap=$(snapshot_json) || { log "save failed: hyprctl unavailable"; return 1; }
 
+  local shape='.windows, .active_workspace' layout='(.windows | map(del(.title))), .active_workspace'
   if [[ -f $SESSION_FILE ]] &&
-     [[ $(jq -c '.windows, .active_workspace' <<<"$snap") == $(jq -c '.windows, .active_workspace' "$SESSION_FILE" 2>/dev/null) ]]; then
+     [[ $(jq -c "$shape" <<<"$snap") == $(jq -c "$shape" "$SESSION_FILE" 2>/dev/null) ]]; then
     return 0   # nothing changed
   fi
 
-  if [[ -f $SESSION_FILE ]]; then
+  # Only titles changed (a browser tab, a terminal prompt): keep the history for
+  # real changes in which windows are open and where.
+  if [[ -f $SESSION_FILE ]] &&
+     [[ $(jq -c "$layout" <<<"$snap") != $(jq -c "$layout" "$SESSION_FILE" 2>/dev/null) ]]; then
     cp "$SESSION_FILE" "$HISTORY_DIR/$(date +%Y%m%d-%H%M%S).json"
     ls -1t "$HISTORY_DIR"/*.json 2>/dev/null | tail -n +$((HISTORY_KEEP + 1)) | xargs -r rm -f
   fi
@@ -268,7 +388,8 @@ cmd_watch() {
     rc=$?
     if (( rc == 0 )); then
       case ${line%%>>*} in
-        openwindow | closewindow | movewindowv2 | changefloatingmode | fullscreen)
+        # Title changes include a terminal starting or quitting a program.
+        openwindow | closewindow | movewindowv2 | changefloatingmode | fullscreen | windowtitlev2)
           pending=1; last_event=$SECONDS ;;
       esac
     elif (( rc <= 128 )); then
@@ -287,18 +408,60 @@ cmd_watch() {
 
 dispatch() { hyprctl dispatch "$1" >/dev/null 2>&1; }
 
+# A Lua string literal that holds any text (long brackets need no escaping).
+lua_str() { printf '[==[%s]==]' "$1"; }
+
+regex_escape() { printf '%s' "$1" | sed 's/[][\.^$*+?(){}|/]/\\&/g'; }
+
 move_silently() {
   local address=$1 workspace=$2
-  dispatch "hl.dsp.window.move({ workspace = \"$workspace\", follow = false, window = \"address:$address\" })"
+  dispatch "hl.dsp.window.move({ workspace = $(lua_str "$workspace"), follow = false, window = $(lua_str "address:$address") })"
 }
 
-launch_argv() {
-  # $1: JSON array
+# A temporary window rule that sends the next window of a class straight to its
+# workspace without showing it on the current one. Apps that hand the launch to
+# a process already running (the browser, Slack, VS Code) open their window
+# from that process, so a rule on the class is what places them.
+rule_add() {
+  local name=$1 class=$2 workspace=$3 floating=$4
+  dispatch "function() _G.osr = _G.osr or {}; _G.osr[$(lua_str "$name")] = hl.window_rule({ match = { class = $(lua_str "^$(regex_escape "$class")\$") }, workspace = $(lua_str "$workspace silent"), float = $floating }) end"
+}
+
+rule_remove() {
+  dispatch "function() local r = _G.osr and _G.osr[$(lua_str "$1")]; if r then r:set_enabled(false); _G.osr[$(lua_str "$1")] = nil end end"
+}
+
+rules_clear() {
+  dispatch 'function() for _, r in pairs(_G.osr or {}) do r:set_enabled(false) end; _G.osr = {} end'
+}
+
+# Start a saved window's app so that it opens on its workspace, in the
+# background. Processes started here (terminals, most apps) are placed by
+# Hyprland's launch rule; the class rule above catches the rest.
+launch_on() {
+  local launch_json=$1 workspace=$2 floating=$3 cmd
   local -a argv
-  mapfile -t argv < <(jq -r '.[]' <<<"$1")
-  log "  launch: ${argv[*]}"
-  setsid "${argv[@]}" >/dev/null 2>&1 </dev/null &
-  disown 2>/dev/null || true
+  mapfile -t argv < <(jq -r '.[]' <<<"$launch_json")
+  cmd=$(printf '%q ' "${argv[@]}")
+  log "  launch on $workspace: ${argv[*]}"
+  dispatch "hl.dsp.exec_cmd($(lua_str "$cmd"), { workspace = $(lua_str "$workspace silent"), float = $floating })"
+}
+
+# Move the mouse pointer to "x,y" (as hyprctl cursorpos prints it).
+pointer_to() {
+  local xy=${1:-}
+  [[ $xy =~ ^-?[0-9]+,-?[0-9]+$ ]] || return 0
+  dispatch "hl.dsp.cursor.move({ x = ${xy%,*}, y = ${xy#*,} })"
+}
+
+# Web apps and the browser need the network up, or they open to a blank page.
+wait_for_network() {
+  local i
+  for ((i = 0; i < 40; i++)); do
+    ip route get 1.1.1.1 >/dev/null 2>&1 && return 0
+    sleep 0.5
+  done
+  log "  network still down after 20s; opening web apps anyway"
 }
 
 cmd_restore() {
@@ -315,9 +478,8 @@ cmd_restore() {
   jq -e '.windows' "$snapshot" >/dev/null 2>&1 || die "not a session file: $snapshot"
 
   load_skips
-  local records
-  records=$(jq -c '.windows' "$snapshot")
-  local total
+  local records total
+  records=$(jq -c '[.windows[] | select(.launch | length > 0)]' "$snapshot")
   total=$(jq 'length' <<<"$records")
   (( total > 0 )) || { log "saved session is empty"; return 0; }
 
@@ -330,111 +492,165 @@ cmd_restore() {
   need_hyprland
   log "restoring $total windows from $snapshot"
 
-  local -A claimed=() last_launch=() last_seen=()
-  local -a matched=()
-  local i key
-  for ((i = 0; i < total; i++)); do matched[i]=0; done
-
-  # At login, windows that are already open (autostarted apps) may stand in for
-  # saved ones. Run by hand, windows already open are left exactly where they are.
-  if (( ! adopt )); then
-    while read -r address; do claimed[$address]=1; done < <(hyprctl clients -j | jq -r '.[].address')
-  fi
-
-  # Launch each distinct command once; repeats are handled below.
-  local -a keys
-  mapfile -t keys < <(jq -r '.[] | .launch | tojson' <<<"$records" | awk '!seen[$0]++')
-  # Terminals open one window per launch, so each saved terminal gets its own.
-  local kclass count n
-  for key in "${keys[@]}"; do
-    kclass=$(jq -r --argjson k "$key" 'map(select(.launch == $k))[0].class' <<<"$records")
-    should_skip "$kclass" "" && continue
-    count=1
-    [[ $kclass =~ $TERMINAL_CLASSES ]] && count=$(jq --argjson k "$key" 'map(select(.launch == $k)) | length' <<<"$records")
-    for ((n = 0; n < count; n++)); do
-      launch_argv "$key"
-      sleep 0.2
-    done
-    last_launch[$key]=$SECONDS
-  done
-
-  local -a rec_class rec_title rec_ws rec_key
+  local -a rec_class rec_ws rec_key rec_float status launched_at uses_pointer
   mapfile -t rec_class < <(jq -r '.[].class' <<<"$records")
-  mapfile -t rec_title < <(jq -r '.[].title // ""' <<<"$records")
   mapfile -t rec_ws < <(jq -r '.[].workspace' <<<"$records")
   mapfile -t rec_key < <(jq -c '.[].launch' <<<"$records")
+  mapfile -t rec_float < <(jq -r '.[] | (.floating == true)' <<<"$records")
+  # Where the middle of each window was, to point the tiling layout at it.
+  local -a rec_center
+  mapfile -t rec_center < <(jq -r '.[] | if (.at and .size) then "\(.at[0] + (.size[0] / 2 | floor)) \(.at[1] + (.size[1] / 2 | floor))" else "" end' <<<"$records")
 
-  # A new window is matched to the saved window it reopens by working out its
-  # launch command the same way a save does: a terminal in /tmp only stands in
-  # for a terminal saved in /tmp. A window whose command doesn't line up after a
-  # while (an app started through a wrapper) falls back to matching by class.
-  local -A first_seen=() win_key=()
-  local remaining=$total
-  local start=$SECONDS clients address class title pid best fallback j wkey
+  local j
+  for ((j = 0; j < total; j++)); do
+    status[j]=pending; launched_at[j]=0; uses_pointer[j]=0
+    should_skip "${rec_class[j]}" "${rec_ws[j]}" && status[j]=skipped
+  done
+
+  # Workspaces in the order they were saved; within each, windows open one at a
+  # time from left to right and top to bottom, as they were saved, so the tiling
+  # layout puts each one back where it was.
+  local -a workspaces
+  mapfile -t workspaces < <(printf '%s\n' "${rec_ws[@]}" | awk '!seen[$0]++')
+
+  # Hyprland's tiling layout splits the window under the mouse pointer to make
+  # room for a new one. Before opening the second and later window on a
+  # workspace, the pointer goes to where that window was, so the right
+  # neighbour is split. It goes back where it was at the end.
+  local pointer_home
+  pointer_home=$(hyprctl cursorpos 2>/dev/null | tr -d ' ')
+
+  trap 'rules_clear; pointer_to "$pointer_home"' EXIT
+
+  local -A claimed=()
+  local address class ws
+  # Windows already open are left where they are; at login, an app that has
+  # already started (an autostarted one) stands in for its saved window.
+  while IFS=$'\t' read -r address class ws _; do
+    claimed[$address]=1
+    (( adopt )) || continue
+    for ((j = 0; j < total; j++)); do
+      [[ ${status[j]} == pending && ${rec_class[j]} == "$class" ]] || continue
+      status[j]="done"
+      [[ $ws != "${rec_ws[j]}" ]] && move_silently "$address" "${rec_ws[j]}"
+      log "  $class already open -> workspace ${rec_ws[j]}"
+      break
+    done
+  done < <(hyprctl clients -j | jq -r '.[] | [.address, .class, .workspace.name, .title] | @tsv')
+
+  local start=$SECONDS clients best busy network_ready=0 w k
   while (( SECONDS - start < RESTORE_TIMEOUT )); do
     clients=$(hyprctl clients -j 2>/dev/null) || break
-    while IFS=$'\t' read -r address class pid title; do
+
+    # Match each new window to the saved window it reopens: the one launched for
+    # its workspace first, then any launched one of its app, then (for apps that
+    # reopen several windows themselves, like VS Code) one not launched yet.
+    while IFS=$'\t' read -r address class ws _; do
       [[ -n ${claimed[$address]:-} ]] && continue
-      : "${first_seen[$address]:=$SECONDS}"
-      if [[ -z ${win_key[$address]:-} ]]; then
-        # A terminal's shell may not have started yet; its folder is unknown until it has.
-        if [[ $class =~ $TERMINAL_CLASSES ]] && ! pgrep -P "$pid" >/dev/null 2>&1 &&
-           (( SECONDS - first_seen[$address] < 3 )); then
-          continue
-        fi
-        win_key[$address]=$(resolve_launch "$class" "$pid" | jq -R . | jq -sc .)
-      fi
-      wkey=${win_key[$address]}
-
-      best=-1 fallback=-1
-      for ((j = 0; j < total; j++)); do
-        (( matched[j] )) && continue
-        [[ ${rec_class[j]} == "$class" ]] || continue
-        if [[ ${rec_key[j]} == "$wkey" ]]; then
-          if [[ ${rec_title[j]} == "$title" ]]; then best=$j; break; fi
-          (( best < 0 )) && best=$j
-        elif (( fallback < 0 )); then
-          fallback=$j
-        fi
+      best=-1
+      for pass in launched-here launched pending; do
+        for ((j = 0; j < total; j++)); do
+          [[ ${rec_class[j]} == "$class" ]] || continue
+          case $pass in
+            launched-here) [[ ${status[j]} == launched && ${rec_ws[j]} == "$ws" ]] ;;
+            launched) [[ ${status[j]} == launched ]] ;;
+            pending) [[ ${status[j]} == pending ]] ;;
+          esac || continue
+          best=$j; break 2
+        done
       done
-      if (( best < 0 )); then
-        (( fallback >= 0 && SECONDS - first_seen[$address] >= RELAUNCH_AFTER )) || continue
-        best=$fallback
+      (( best < 0 )) && continue
+      claimed[$address]=1
+      status[best]="done"
+      rule_remove "osr-$best"
+      if [[ $ws != "${rec_ws[best]}" ]]; then
+        move_silently "$address" "${rec_ws[best]}"
       fi
+      log "  $class opened on workspace ${rec_ws[best]}"
+    done < <(jq -r '.[] | select(.mapped) | [.address, .class, .workspace.name, .title] | @tsv' <<<"$clients")
 
-      matched[best]=1; claimed[$address]=1
-      last_seen[${rec_key[best]}]=$SECONDS
-      log "  $class -> workspace ${rec_ws[best]}"
-      move_silently "$address" "${rec_ws[best]}"
-    done < <(jq -r '.[] | select(.mapped) | [.address, .class, (.pid|tostring), .title] | @tsv' <<<"$clients")
-
-    remaining=0
-    for ((j = 0; j < total; j++)); do (( matched[j] )) || ((remaining++)); done
-    (( remaining == 0 )) && break
-
-    # An app that has had time to open all its windows and is still short
-    # (two terminals in the same folder, two browser windows) gets launched again.
+    # Give up on an app that never showed a window (and don't try it again).
     for ((j = 0; j < total; j++)); do
-      (( matched[j] )) && continue
-      key=${rec_key[j]}
-      local quiet_since=${last_seen[$key]:-${last_launch[$key]:-0}}
-      (( ${last_launch[$key]:-0} > quiet_since )) && quiet_since=${last_launch[$key]}
-      if (( SECONDS - quiet_since >= RELAUNCH_AFTER )); then
-        launch_argv "$key"
-        last_launch[$key]=$SECONDS
+      if [[ ${status[j]} == launched ]] && (( SECONDS - launched_at[j] >= WINDOW_TIMEOUT )); then
+        status[j]=failed
+        rule_remove "osr-$j"
+        log "  ${rec_class[j]} did not open a window within ${WINDOW_TIMEOUT}s"
       fi
     done
-    sleep 0.5
+
+    # Start the next window on each workspace whose previous one has appeared.
+    local left=0
+    for w in "${workspaces[@]}"; do
+      busy=0
+      for ((j = 0; j < total; j++)); do
+        [[ ${rec_ws[j]} == "$w" && ${status[j]} == launched ]] && { busy=1; break; }
+      done
+      (( busy )) && { left=1; continue; }
+      for ((j = 0; j < total; j++)); do
+        [[ ${rec_ws[j]} == "$w" && ${status[j]} == pending ]] || continue
+        left=1
+        local is_terminal=0
+        [[ ${rec_class[j]} =~ $TERMINAL_CLASSES ]] && is_terminal=1
+        # The pointer is shared: one placement that needs it at a time.
+        local needs_pointer=0
+        if [[ ${rec_float[j]} != true && -n ${rec_center[j]} ]]; then
+          for ((k = 0; k < j; k++)); do
+            [[ ${rec_ws[k]} == "$w" && ${status[k]} != skipped ]] && { needs_pointer=1; break; }
+          done
+        fi
+        if (( needs_pointer )); then
+          for ((k = 0; k < total; k++)); do
+            [[ ${status[k]} == launched && ${uses_pointer[k]} == 1 ]] && { busy=1; break; }
+          done
+          (( busy )) && break
+        fi
+        # One class rule per app at a time, so each window lands on its own workspace.
+        if (( ! is_terminal )); then
+          for ((k = 0; k < total; k++)); do
+            [[ ${status[k]} == launched && ${rec_class[k]} == "${rec_class[j]}" ]] && { busy=1; break; }
+          done
+          (( busy )) && break
+          if (( ! network_ready )) && [[ ${rec_key[j]} == *omarchy-launch-webapp* || ${rec_key[j]} == *omarchy-launch-browser* ]]; then
+            wait_for_network; network_ready=1
+          fi
+          rule_add "osr-$j" "${rec_class[j]}" "$w" "${rec_float[j]}"
+        fi
+        if (( needs_pointer )); then
+          pointer_to "${rec_center[j]// /,}"
+          uses_pointer[j]=1
+        fi
+        launch_on "${rec_key[j]}" "$w" "${rec_float[j]}"
+        status[j]=launched; launched_at[j]=$SECONDS
+        break
+      done
+    done
+    (( left )) || break
+    sleep 0.3
   done
+  rules_clear
+  trap - EXIT
 
   local active
   active=$(jq -r '.active_workspace // empty' "$snapshot")
-  [[ -n $active ]] && dispatch "hl.dsp.focus({ workspace = \"$active\" })"
+  [[ -n $active ]] && dispatch "hl.dsp.focus({ workspace = $(lua_str "$active") })"
+  # After the focus change, which can move the pointer onto the focused window.
+  pointer_to "$pointer_home"
 
-  local restored=$((total - remaining))
-  log "restored $restored of $total windows"
+  local restored=0 failed=()
+  for ((j = 0; j < total; j++)); do
+    case ${status[j]} in
+      done) ((restored++)) ;;
+      skipped) ;;
+      *) failed+=("${rec_class[j]}") ;;
+    esac
+  done
+  log "restored $restored of $total windows${failed[*]:+; not opened: ${failed[*]}}"
   if command -v omarchy-notification-send >/dev/null; then
-    omarchy-notification-send -g 󰑓 "Session restored" "Reopened $restored of $total windows" >/dev/null 2>&1 || true
+    if (( ${#failed[@]} )); then
+      omarchy-notification-send -g 󰑓 "Session restored" "Reopened $restored of $total windows. Didn't open: $(printf '%s\n' "${failed[@]}" | sort -u | paste -sd, | sed 's/,/, /g')" >/dev/null 2>&1 || true
+    else
+      omarchy-notification-send -g 󰑓 "Session restored" "Reopened $restored windows" >/dev/null 2>&1 || true
+    fi
   fi
 }
 
@@ -487,8 +703,8 @@ cmd_status() {
 cmd_list() {
   local file=${1:-$SESSION_FILE}
   [[ -f $file ]] || die "no saved session"
-  jq -r '.windows[] | "\(.workspace)\t\(.class)\t\(.title)"' "$file" |
-    column -t -s $'\t' -N WORKSPACE,APP,TITLE
+  jq -r '.windows[] | "\(.workspace)\t\(.class)\t\(.program // "")\t\(.title)"' "$file" |
+    column -t -s $'\t' -N WORKSPACE,APP,RUNNING,TITLE
 }
 
 cmd_history() {

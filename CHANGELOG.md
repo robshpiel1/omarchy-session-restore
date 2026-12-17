@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.3.1
+
+- `omarchy-session-restore menu add|remove` adds or removes the
+  "Reopen Windows at Login" row in the Omarchy menu, so plugin users get the
+  same on/off row as the install script. The row now calls Omarchy's own
+  toggle commands, so it works however the tool was installed.
+- Fixed: the menu row's quotes were stripped as it was written to the menu file
+- `uninstall.sh` keeps the on/off setting (like saved sessions) unless
+  `--purge`, so switching to the plugin leaves reopening on
+- README: switching from the install script to the plugin
+- `start` only restores within the first 5 minutes of a session, so adding or
+  enabling the plugin while your apps are open just starts saving instead of
+  opening everything a second time
+
 ## 0.3.0
 
 - Now an Omarchy plugin: `omarchy plugin add <repo> --enable` installs it as a

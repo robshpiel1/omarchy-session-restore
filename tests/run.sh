@@ -50,16 +50,16 @@ echo "helpers"
   spawn() { bash -c "$1" >/dev/null 2>&1 & sleep 0.2; echo $!; }
   join() { tr '\n' ' ' | sed 's/ $//'; }
   tool=$SANDBOX/unit/mytool; printf '#!/bin/sh\n' >"$tool"; chmod +x "$tool"
-  p=$(spawn 'exec -a htop sleep 30');                 check "a TUI runs again" eq "$(terminal_command "$p" | join)" "htop 30"; kill "$p"
-  p=$(spawn 'exec -a claude sleep 30');               check "Claude Code continues its conversation" eq "$(terminal_command "$p" | join)" "claude --continue"; kill "$p"
-  p=$(spawn 'exec -a sudo sleep 30');                 check "sudo never runs again" eq "$(terminal_command "$p")" ""; kill "$p"
-  p=$(spawn 'exec -a git sleep 30');                  check "git never runs again" eq "$(terminal_command "$p")" ""; kill "$p"
-  p=$(spawn "exec -a python3 tail $tool -f");         check "an interpreter runs the script itself" eq "$(terminal_command "$p" | join)" "$tool -f"; kill "$p"
-  p=$(spawn 'exec -a bash sleep 30');                 check "a nested shell is just a prompt" eq "$(terminal_command "$p" | head -c 4)" "bash"; kill "$p"
+  p=$(spawn 'exec -a htop sleep 30');                 check "a TUI runs again" eq "$(terminal_command "$p" | join)" "htop 30"; kill "$p" 2>/dev/null
+  p=$(spawn 'exec -a claude sleep 30');               check "Claude Code continues its conversation" eq "$(terminal_command "$p" | join)" "claude --continue"; kill "$p" 2>/dev/null
+  p=$(spawn 'exec -a sudo sleep 30');                 check "sudo never runs again" eq "$(terminal_command "$p")" ""; kill "$p" 2>/dev/null
+  p=$(spawn 'exec -a git sleep 30');                  check "git never runs again" eq "$(terminal_command "$p")" ""; kill "$p" 2>/dev/null
+  p=$(spawn "exec -a python3 tail $tool -f");         check "an interpreter runs the script itself" eq "$(terminal_command "$p" | join)" "$tool -f"; kill "$p" 2>/dev/null
+  p=$(spawn 'exec -a bash sleep 30');                 check "a nested shell is just a prompt" eq "$(terminal_command "$p" | head -c 4)" "bash"; kill "$p" 2>/dev/null
   p=$(spawn 'sleep 30 | (exec -a "/opt/App --flag --other" cat)'); c=$(pgrep -P "$p" -x cat)
   check "a one-string command line is split" eq "$(proc_argv "$c" | tail -n 2 | join)" "--flag --other"; pkill -P "$p"; kill "$p" 2>/dev/null
   printf '%s\n' 'command:^btop$' >>"$XDG_CONFIG_HOME/omarchy-session-restore/skip"; load_skips
-  p=$(spawn 'exec -a btop sleep 30');                 check "user skip by command" eq "$(terminal_command "$p")" ""; kill "$p"
+  p=$(spawn 'exec -a btop sleep 30');                 check "user skip by command" eq "$(terminal_command "$p")" ""; kill "$p" 2>/dev/null
 
   # Launchers.
   export XDG_DATA_HOME=$SANDBOX/unit/.local/share XDG_DATA_DIRS=$SANDBOX/unit/none
@@ -107,8 +107,14 @@ echo "install / uninstall"
   cat >"$SANDBOX/stubs/omarchy-toggle" <<'EOF'
 #!/bin/sh
 f="$HOME/.local/state/omarchy/toggles/$1"; mkdir -p "$(dirname "$f")"
-case $2 in on) touch "$f" ;; off) rm -f "$f" ;; esac
+case ${2:-toggle} in
+  on) touch "$f" ;;
+  off) rm -f "$f" ;;
+  toggle) if [ -f "$f" ]; then rm -f "$f"; else touch "$f"; fi ;;
+esac
 EOF
+  printf '#!/bin/sh\n[ -f "$HOME/.local/state/omarchy/toggles/$1" ]\n' >"$SANDBOX/stubs/omarchy-toggle-enabled"
+  printf '#!/bin/sh\nexit 0\n' >"$SANDBOX/stubs/omarchy-notification-send"
   chmod +x "$SANDBOX/stubs/"*
   run() { env -i HOME="$H" PATH="$SANDBOX/stubs:/usr/bin:/bin" "$@" >/dev/null 2>&1; }
 
@@ -119,6 +125,13 @@ EOF
   check "skip list written" test -f "$H/.config/omarchy-session-restore/skip"
   check "menu row added" grep -q '"trigger.toggle.session-restore"' "$H/.config/omarchy/extensions/omarchy-menu.jsonc"
   check "menu still ends with its closing brace" eq "$(tail -n1 "$H/.config/omarchy/extensions/omarchy-menu.jsonc")" "}"
+  row=$(sed -n 's/^  "trigger.toggle.session-restore": \(.*\),$/\1/p' "$H/.config/omarchy/extensions/omarchy-menu.jsonc")
+  check "menu row is valid JSON" jq -e . <<<"$row"
+  check "menu row works without the installed command" not grep -q "/.local/bin/" <<<"$row"
+  check "menu row uses Omarchy's toggle" eq "$(jq -r .checked <<<"$row")" "omarchy-toggle-enabled session-restore"
+  # The action as the menu runs it, with the stubbed toggle: turns it off, then on.
+  check "menu action toggles off" bash -c "PATH='$SANDBOX/stubs':\$PATH HOME='$H' bash -c \"\$(jq -r .action <<<'$row')\"; test ! -f '$H/.local/state/omarchy/toggles/session-restore'"
+  check "menu action toggles on" bash -c "PATH='$SANDBOX/stubs':\$PATH HOME='$H' bash -c \"\$(jq -r .action <<<'$row')\"; test -f '$H/.local/state/omarchy/toggles/session-restore'"
 
   run "$H/.local/bin/omarchy-session-restore" off
   run "$REPO/install.sh"
@@ -126,11 +139,22 @@ EOF
   check "reinstall adds the menu row only once" eq "$(grep -c 'trigger.toggle.session-restore' "$H/.config/omarchy/extensions/omarchy-menu.jsonc")" 1
   check "reinstall keeps it off when turned off" test ! -f "$H/.local/state/omarchy/toggles/session-restore"
 
+  run "$H/.local/bin/omarchy-session-restore" on
   run "$REPO/uninstall.sh"; check "uninstall succeeds" test $? -eq 0
+  check "uninstall keeps the on/off setting" test -f "$H/.local/state/omarchy/toggles/session-restore"
   check "login hook removed" not grep -q omarchy-session-restore "$H/.config/hypr/autostart.lua"
   check "autostart.lua otherwise untouched" eq "$(cat "$H/.config/hypr/autostart.lua")" "-- Extra autostart processes."
   check "menu row removed" not grep -q session-restore "$H/.config/omarchy/extensions/omarchy-menu.jsonc"
   check "command removed" test ! -e "$H/.local/bin/omarchy-session-restore"
+  run "$REPO/uninstall.sh" --purge
+  check "uninstall --purge removes the on/off setting" test ! -f "$H/.local/state/omarchy/toggles/session-restore"
+
+  # The plugin way: the bundled command adds and removes the same menu row.
+  run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu add
+  run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu add
+  check "menu add (plugin) adds the row once" eq "$(grep -c 'trigger.toggle.session-restore' "$H/.config/omarchy/extensions/omarchy-menu.jsonc")" 1
+  run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu remove
+  check "menu remove takes it out" not grep -q session-restore "$H/.config/omarchy/extensions/omarchy-menu.jsonc"
   exit $((fail > 0))
 ) || fail=$((fail + 1))
 

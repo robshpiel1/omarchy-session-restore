@@ -4,6 +4,8 @@ Reopen your apps, on the workspaces you left them on, when you log back in to
 [Omarchy](https://omarchy.org). It works like the Mac's **"Reopen windows when
 logging back in"**: restart, log in, and your desktop is back the way it was.
 
+<img src="docs/menu-toggle.png" alt="The Omarchy menu's Trigger › Toggle list, with a Reopen Windows row checked" width="302" align="right">
+
 - Remembers every window and its workspace while you work, quietly in the background
 - Reopens each window straight onto its own workspace, in its old place in the layout, with nothing moving around on screen, then returns you to the workspace you were on
 - Brings back what was running in your terminals (btop, htop, Claude Code, ...) in the folder it was running in
@@ -27,18 +29,28 @@ script to the plugin, see [Switching to the plugin](#switching-from-the-install-
 omarchy plugin add https://github.com/robshpiel1/omarchy-session-restore.git --enable
 ```
 
-That's all. The plugin runs as a background service inside the Omarchy shell.
-It changes none of your config files, and it starts saving your windows right
-away. The first time it runs, it turns reopening at login **on**.
+That's all. The plugin runs as a background service inside the Omarchy shell,
+and it starts saving your windows right away. The first time it runs, it turns
+reopening at login **on**.
 
-Optionally, add an on/off row to the Omarchy menu (**Trigger › Toggle ›
-Reopen Windows at Login**). This adds one marked entry to your own
-`~/.config/omarchy/extensions/omarchy-menu.jsonc`, and `menu remove` takes it
-out again:
+#### Add the on/off switch to the Omarchy menu
+
+Right after installing, a notification offers to add a **Reopen Windows**
+switch to the Omarchy menu: click **Add switch to menu**. If you missed it,
+run:
 
 ```bash
 ~/.config/omarchy/plugins/io.github.robshpiel1.session-restore/bin/omarchy-session-restore menu add
 ```
+
+Then open the Omarchy menu (<kbd>Super</kbd> + <kbd>Space</kbd>)
+and go to **Trigger › Toggle**. **Reopen Windows** shows a ✓ while it's on;
+pick it to switch. Or go straight there with `omarchy menu summon trigger.toggle`.
+
+This is the only config file the plugin ever changes. It adds one marked entry
+to `~/.config/omarchy/extensions/omarchy-menu.jsonc` and backs the file up first.
+`menu remove` takes it out again. Plugins can't add rows to the menu themselves,
+which is why this is a separate step.
 
 Omarchy warns that plugins run unsandboxed. This one runs only its bundled
 script, `bin/omarchy-session-restore`, which you can read in full. See
@@ -58,7 +70,7 @@ The installer:
 
 1. copies `omarchy-session-restore` into `~/.local/bin`
 2. adds one marked block to `~/.config/hypr/autostart.lua`, which runs it at login
-3. adds a **Reopen Windows at Login** row to the Omarchy menu (**Trigger › Toggle**)
+3. adds a **Reopen Windows** switch to the Omarchy menu (**Trigger › Toggle**)
 4. turns the feature **on** the first time it's installed
 5. starts saving your windows right away, so you don't need to log out first
 
@@ -69,7 +81,7 @@ Running `./install.sh` again upgrades the installed copy and leaves your on/off 
 
 | Where | How |
 |---|---|
-| Omarchy menu | **Trigger › Toggle › Reopen Windows at Login** (✓ when on). Added by the install script, or for the plugin by `menu add` (above) |
+| Omarchy menu | **Trigger › Toggle › Reopen Windows** (✓ when on). Added by the install script, or for the plugin by `menu add` ([above](#add-the-onoff-switch-to-the-omarchy-menu)) |
 | Omarchy CLI | `omarchy toggle session-restore` (or `... on` / `... off`) |
 | This tool | `omarchy-session-restore on`, `off` or `toggle` (as a plugin: `~/.config/omarchy/plugins/io.github.robshpiel1.session-restore/bin/omarchy-session-restore`) |
 
@@ -155,6 +167,10 @@ program you're back at a prompt, as before.
   you had in that folder.
 - A script started through an interpreter (`python3 /path/to/tool`) comes back
   as the script itself.
+- A command whose launcher hands over to an interpreter running inline code
+  (`hermes` runs `python3 -I -c '<code>'`) comes back as the command you
+  typed, with its arguments. Bash records that for every program it starts.
+  If it can't be found, the terminal reopens at a prompt instead.
 - Commands that change the system or your files, or ask for a password, are
   never run again by themselves: `sudo`, `su`, `rm`, `mv`, `cp`, `dd`,
   `rsync`, package managers (`pacman`, `yay`, `npm`, `pip`, `cargo`, ...),

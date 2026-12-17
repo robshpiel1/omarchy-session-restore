@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.3
+
+- Fixed: `menu add` (and the install script) could leave the Omarchy menu
+  file unreadable. When the last entry in the file had no comma after it, the
+  new row went in after it without one, and Omarchy then ignored every entry
+  in the file, including the new row. The comma is now added. The file is
+  checked the way Omarchy reads it after every change, and left as it was if
+  it doesn't read.
+- The menu row is now just **Reopen Windows**. The longer label was cut off,
+  hiding its ✓.
+- On its first run, the plugin sends a notification with an **Add switch to
+  menu** button.
+- README: how to add and use the menu switch, with a screenshot.
+- Tests: the tests no longer follow `XDG_CONFIG_HOME` and friends to the real
+  config of whoever runs them.
+
+## 0.3.2
+
+- Fixed: a terminal running `hermes` reopened at a prompt. Its launcher runs
+  `python3 -I -c '<multi-line code>'`, and the code's line breaks split the
+  saved command apart. Commands whose launcher runs inline code now come back
+  as the command that was typed (bash records it for every program it starts).
+  Command lines are now passed around NUL-separated, so arguments with line
+  breaks stay whole, and a command line that holds code or other multi-line
+  text is never run again.
+
 ## 0.3.1
 
 - `omarchy-session-restore menu add|remove` adds or removes the

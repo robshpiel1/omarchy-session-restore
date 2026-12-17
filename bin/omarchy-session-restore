@@ -7,7 +7,7 @@
 
 set -uo pipefail
 
-VERSION="0.3.1"
+VERSION="0.3.3"
 NAME="omarchy-session-restore"
 TOGGLE="session-restore"
 
@@ -148,26 +148,56 @@ proc_argv() {
     read -ra argv <<<"$rest"
     argv=("$exe" "${argv[@]}")
   fi
-  printf '%s\n' "${argv[@]}"
+  printf '%s\0' "${argv[@]}"
+}
+
+# The command the user typed, as bash recorded it for the program it started
+# ("_" in the program's environment: the path bash ran). Launchers that exec
+# into an interpreter running inline code (hermes is "python3 -I -c '<code>'")
+# keep it, so it names the command to run again.
+typed_command() {
+  local cmd
+  cmd=$(tr '\0' '\n' <"/proc/$1/environ" 2>/dev/null | sed -n 's/^_=//p' | head -n1)
+  [[ $cmd == /* && -x $cmd && ! -d $cmd ]] || return 1
+  printf '%s' "$cmd"
 }
 
 # What to run in a reopened terminal so the program that was running in it
 # comes back. Prints nothing when the terminal was at a prompt, or when the
 # program is one that shouldn't run again by itself.
 terminal_command() {
-  local job=$1 base p
+  local job=$1 base p i typed
   local -a argv
-  mapfile -t argv < <(proc_argv "$job") || return 0
+  mapfile -d '' -t argv < <(proc_argv "$job")
   (( ${#argv[@]} )) || return 0
 
-  # "python3 /path/to/tool": run the tool itself.
   base=${argv[0]##*/}
-  if [[ $base =~ $INTERPRETERS ]] && (( ${#argv[@]} > 1 )) && [[ ${argv[1]} != -* && -f ${argv[1]} ]]; then
-    argv=("${argv[@]:1}")
+  if [[ $base =~ $INTERPRETERS ]] && (( ${#argv[@]} > 1 )); then
+    # Skip the interpreter's own options (python3 -I -u ...).
+    for ((i = 1; i < ${#argv[@]}; i++)); do
+      [[ ${argv[i]} == -* && ${argv[i]} != -c && ${argv[i]} != -e && ${argv[i]} != -m ]] || break
+    done
+    if [[ ${argv[i]:-} == -c || ${argv[i]:-} == -e ]]; then
+      # Inline code: a launcher script started it. Run the command that was
+      # typed, with the arguments that followed the code; without one, there
+      # is nothing safe to run again.
+      typed=$(typed_command "$job") || return 0
+      [[ ${typed##*/} =~ $INTERPRETERS ]] && return 0
+      if [[ $base =~ $SHELLS ]]; then
+        argv=("$typed" "${argv[@]:i+3}")   # bash -c code $0 args...
+      else
+        argv=("$typed" "${argv[@]:i+2}")
+      fi
+    elif (( i < ${#argv[@]} )) && [[ ${argv[i]} != -* && -f ${argv[i]} ]]; then
+      # "python3 /path/to/tool": run the tool itself.
+      argv=("${argv[@]:i}")
+    fi
     base=${argv[0]##*/}
   fi
   # A plain nested shell is just a prompt.
   [[ $base =~ $SHELLS ]] && (( ${#argv[@]} == 1 )) && return 0
+  # Never run again a command line holding code or other multi-line text.
+  for p in "${argv[@]}"; do [[ $p == *$'\n'* ]] && return 0; done
   # A full path to something that is also on PATH reads better by name.
   if [[ ${argv[0]} == /* ]] && [[ $(command -v "$base" 2>/dev/null) -ef ${argv[0]} ]]; then
     argv[0]=$base
@@ -179,7 +209,7 @@ terminal_command() {
   if [[ $base == claude ]]; then
     argv=(claude --continue)
   fi
-  printf '%s\n' "${argv[@]}"
+  printf '%s\0' "${argv[@]}"
 }
 
 # The directory a process is in, or $HOME.
@@ -246,7 +276,7 @@ resolve_launch() {
     shell=$(terminal_shell "$pid") || shell=$pid
     cwd=$(proc_cwd "$shell")
     if job=$(terminal_job "$pid"); then
-      mapfile -t cmd < <(terminal_command "$job")
+      mapfile -d '' -t cmd < <(terminal_command "$job")
     fi
     if (( ${#cmd[@]} )); then
       # Run it in an interactive shell (so PATH and aliases are the usual ones),
@@ -275,18 +305,18 @@ resolve_launch() {
   elif entry=$(desktop_entry_for_class "$class"); then
     argv=(uwsm-app -- "$entry")
   else
-    mapfile -t argv < <(proc_argv "$pid")
+    mapfile -d '' -t argv < <(proc_argv "$pid")
     [[ ${#argv[@]} -gt 0 && -n ${argv[0]} ]] || return 1
     argv=(uwsm-app -- "${argv[@]}")
   fi
-  printf '%s\n' "${argv[@]}"
+  printf '%s\0' "${argv[@]}"
 }
 
 # The program running in a terminal window, for display ("btop", "claude").
 terminal_label() {
   local job
   job=$(terminal_job "$1") || return 0
-  terminal_command "$job" | head -n1 | sed 's|.*/||'
+  terminal_command "$job" | head -z -n1 | tr -d '\0' | sed 's|.*/||'
 }
 
 shutting_down() {
@@ -313,7 +343,7 @@ snapshot_json() {
   while IFS= read -r line; do
     class=$(jq -r .class <<<"$line"); pid=$(jq -r .pid <<<"$line"); ws=$(jq -r .workspace <<<"$line")
     should_skip "$class" "$ws" && continue
-    launch=$(resolve_launch "$class" "$pid" | jq -R . | jq -sc .) || continue
+    launch=$(resolve_launch "$class" "$pid" | jq -Rsc 'split("\u0000") | .[:-1]') || continue
     [[ $launch == "[]" ]] && continue
     program=""
     [[ $class =~ $TERMINAL_CLASSES ]] && program=$(terminal_label "$pid")
@@ -661,6 +691,21 @@ cmd_restore() {
 # ------------------------------------------------------------------ start ----
 
 # Called once at login from ~/.config/hypr/autostart.lua.
+# Once, on the first run: say it's on, and offer the menu switch. Installed
+# as a plugin, nothing else would tell people the switch exists.
+first_run_tip() {
+  grep -qF -- "$MENU_BEGIN" "$MENU_FILE" 2>/dev/null && {
+    omarchy-notification-send -g 󰑓 "Reopen windows at login is on" \
+      "Your apps will come back on their workspaces after a restart. Switch it off in the Omarchy menu: Trigger › Toggle › Reopen Windows." >/dev/null 2>&1 || true
+    return 0
+  }
+  local self
+  self=$(realpath "${BASH_SOURCE[0]}")
+  omarchy-notification-send -g 󰑓 "Reopen windows at login is on" \
+    "Your apps will come back on their workspaces after a restart. Add an on/off switch to the Omarchy menu (Trigger › Toggle)?" \
+    --action "Add switch to menu" bash "$self" menu add >/dev/null 2>&1 || true
+}
+
 cmd_start() {
   need_hyprland
   mkdir -p "$RUNTIME_DIR"
@@ -671,6 +716,7 @@ cmd_start() {
     mkdir -p "$STATE_DIR"
     omarchy-toggle "$TOGGLE" on 2>/dev/null || true
     log "first run: reopening at login turned on"
+    first_run_tip
   fi
 
   # Restore once per login. The Omarchy shell (which starts this as a plugin)
@@ -747,7 +793,7 @@ MENU_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/extensions/omarchy-menu.jso
 MENU_BEGIN="// >>> $NAME"
 MENU_END="// <<< $NAME"
 
-# The "Reopen Windows at Login" row under Trigger > Toggle in the Omarchy menu.
+# The "Reopen Windows" row under Trigger > Toggle in the Omarchy menu.
 # It lives in your own menu file and calls only Omarchy's toggle commands, so it
 # works however this was installed (plugin or install script).
 menu_row() {
@@ -755,11 +801,18 @@ menu_row() {
   local off='omarchy-notification-send -g 󰑓 "Reopen windows at login: off" "You will start with an empty desktop"'
   jq -cn --arg toggle "$TOGGLE" --arg on "$on" --arg off "$off" '{
     icon: "󰑓",
-    label: "Reopen Windows at Login",
-    description: "Reopen your apps on their workspaces after a restart",
+    label: "Reopen Windows",
+    description: "Reopen your apps on their workspaces when you log in",
     checked: ("omarchy-toggle-enabled " + $toggle),
     action: ("omarchy-toggle " + $toggle + "; if omarchy-toggle-enabled " + $toggle + "; then " + $on + "; else " + $off + "; fi")
   }'
+}
+
+# Whether the menu file still reads as the Omarchy menu does: it drops lines
+# that are only a // comment and commas before a closing brace, then parses
+# what is left as JSON. One missing comma and Omarchy ignores the whole file.
+menu_valid() {
+  sed -E '/^[[:space:]]*\/\//d' "$1" | perl -0pe 's/,(\s*[}\]])/$1/g' | jq -e 'type == "object"' >/dev/null 2>&1
 }
 
 menu_remove() {
@@ -776,7 +829,9 @@ cmd_menu() {
     add)
       mkdir -p "$(dirname "$MENU_FILE")"
       [[ -f $MENU_FILE ]] || printf '{\n}\n' >"$MENU_FILE"
-      cp "$MENU_FILE" "$MENU_FILE.bak.$NAME.$(date +%s)"
+      local backup
+      backup="$MENU_FILE.bak.$NAME.$(date +%s)"
+      cp "$MENU_FILE" "$backup"
       menu_remove
       # Insert before the object's closing brace (the last line that is just "}").
       # The row goes through the environment: awk -v would unescape its \" quotes.
@@ -785,18 +840,28 @@ cmd_menu() {
         { lines[NR] = $0 }
         END {
           for (i = NR; i > 0; i--) if (lines[i] ~ /^[[:space:]]*}[[:space:]]*$/) { last = i; break }
+          # The entry above the row needs a comma after it, or the file stops
+          # being JSON. Skip blank and comment-only lines to find it.
+          for (i = last - 1; i > 0; i--) if (lines[i] !~ /^[[:space:]]*(\/\/.*)?$/) { prev = i; break }
+          if (prev && lines[prev] !~ /[,{][[:space:]]*$/) sub(/[[:space:]]*$/, ",", lines[prev])
           for (i = 1; i <= NR; i++) {
             if (i == last) { print b; print ENVIRON["OSR_ROW"]; print e }
             print lines[i]
           }
-        }' "$MENU_FILE" >"$MENU_FILE.tmp" && mv "$MENU_FILE.tmp" "$MENU_FILE"
-      echo "Added \"Reopen Windows at Login\" to the Omarchy menu (Trigger > Toggle)"
+        }' "$MENU_FILE" >"$MENU_FILE.tmp"
+      if ! menu_valid "$MENU_FILE.tmp"; then
+        rm -f "$MENU_FILE.tmp"
+        cp "$backup" "$MENU_FILE"
+        die "could not add the menu row: $MENU_FILE did not read as JSON afterwards (left unchanged)"
+      fi
+      mv "$MENU_FILE.tmp" "$MENU_FILE"
+      echo "Added \"Reopen Windows\" to the Omarchy menu (Trigger > Toggle)"
       ;;
     remove)
       if grep -qF -- "$MENU_BEGIN" "$MENU_FILE" 2>/dev/null; then
         cp "$MENU_FILE" "$MENU_FILE.bak.$NAME.$(date +%s)"
         menu_remove
-        echo "Removed \"Reopen Windows at Login\" from the Omarchy menu"
+        echo "Removed \"Reopen Windows\" from the Omarchy menu"
       fi
       ;;
     *) die "usage: $NAME menu add|remove" ;;
@@ -846,7 +911,7 @@ Usage: $NAME <command>
   save              Save the current windows now
   restore [file]    Reopen the saved session now (add --dry-run to only show commands)
   history           List older saved sessions, to restore one by hand
-  menu add|remove   Add or remove "Reopen Windows at Login" in the Omarchy menu
+  menu add|remove   Add or remove "Reopen Windows" in the Omarchy menu
   start             Restore (once per login, if on) and start watching
   stop              Stop watching (saved sessions are kept)
   watch             Keep the saved session up to date as windows change

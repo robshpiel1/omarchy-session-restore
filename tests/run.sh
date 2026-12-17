@@ -21,6 +21,9 @@ matches() { [[ $1 =~ $2 ]]; }
 eq() { [[ $1 == "$2" ]] || { printf '       expected: %s\n       got:      %s\n' "$2" "$1"; return 1; }; }
 
 SANDBOX=$(mktemp -d)
+# Keep every command away from the real config: tests that pass HOME alone
+# would otherwise still follow XDG_CONFIG_HOME and friends to the real files.
+export XDG_CONFIG_HOME=$SANDBOX/xdg/config XDG_STATE_HOME=$SANDBOX/xdg/state XDG_DATA_HOME=$SANDBOX/xdg/data XDG_DATA_DIRS=$SANDBOX/xdg/none
 trap 'rm -rf "$SANDBOX"' EXIT
 
 echo "helpers"
@@ -48,7 +51,7 @@ echo "helpers"
 
   # Programs running in a terminal: stand-in processes with the right names.
   spawn() { bash -c "$1" >/dev/null 2>&1 & sleep 0.2; echo $!; }
-  join() { tr '\n' ' ' | sed 's/ $//'; }
+  join() { tr '\0\n' '  ' | sed 's/ *$//'; }
   tool=$SANDBOX/unit/mytool; printf '#!/bin/sh\n' >"$tool"; chmod +x "$tool"
   p=$(spawn 'exec -a htop sleep 30');                 check "a TUI runs again" eq "$(terminal_command "$p" | join)" "htop 30"; kill "$p" 2>/dev/null
   p=$(spawn 'exec -a claude sleep 30');               check "Claude Code continues its conversation" eq "$(terminal_command "$p" | join)" "claude --continue"; kill "$p" 2>/dev/null
@@ -57,7 +60,18 @@ echo "helpers"
   p=$(spawn "exec -a python3 tail $tool -f");         check "an interpreter runs the script itself" eq "$(terminal_command "$p" | join)" "$tool -f"; kill "$p" 2>/dev/null
   p=$(spawn 'exec -a bash sleep 30');                 check "a nested shell is just a prompt" eq "$(terminal_command "$p" | head -c 4)" "bash"; kill "$p" 2>/dev/null
   p=$(spawn 'sleep 30 | (exec -a "/opt/App --flag --other" cat)'); c=$(pgrep -P "$p" -x cat)
-  check "a one-string command line is split" eq "$(proc_argv "$c" | tail -n 2 | join)" "--flag --other"; pkill -P "$p"; kill "$p" 2>/dev/null
+  check "a one-string command line is split" eq "$(proc_argv "$c" | tr '\0' '\n' | tail -n 2 | join)" "--flag --other"; pkill -P "$p"; kill "$p" 2>/dev/null
+  nul() { tr '\0' ' ' | sed 's/ $//'; }
+  # A launcher (like hermes) that execs "python3 -I -c '<multi-line code>' args":
+  # bash recorded the typed command in "_", so that is what comes back.
+  code=$'import time\ntime.sleep(30)'
+  p=$(spawn "exec env _=$tool python3 -I -c '$code' --profile work")
+  check "a launcher running inline code comes back as the typed command" eq "$(terminal_command "$p" | nul)" "$tool --profile work"; kill "$p" 2>/dev/null
+  p=$(spawn "exec env _=/nonexistent python3 -I -c '$code'")
+  check "inline code with no typed command is not run again" eq "$(terminal_command "$p")" ""; kill "$p" 2>/dev/null
+  p=$(spawn "exec -a vim python3 -c 'import time; time.sleep(30)' $'two\nlines'")
+  check "(a live process with a multi-line argument)" kill -0 "$p"
+  check "multi-line arguments are never run again" eq "$(terminal_command "$p")" ""; kill "$p" 2>/dev/null
   printf '%s\n' 'command:^btop$' >>"$XDG_CONFIG_HOME/omarchy-session-restore/skip"; load_skips
   p=$(spawn 'exec -a btop sleep 30');                 check "user skip by command" eq "$(terminal_command "$p")" ""; kill "$p" 2>/dev/null
 
@@ -92,7 +106,7 @@ echo "plugin"
   sleep 30 & w=$!; echo "$w" >"$RUNTIME_DIR/watch.pid"
   check "status sees the watcher" eq "$(watcher_pid)" "$w"
   cmd_stop; sleep 0.2
-  check "stop ends the watcher" not kill -0 "$w"
+  check "stop ends the watcher" not kill -0 "$w" 2>/dev/null
   check "stop with nothing running is fine" cmd_stop
   exit $((fail > 0))
 ) || fail=$((fail + 1))
@@ -155,6 +169,37 @@ EOF
   check "menu add (plugin) adds the row once" eq "$(grep -c 'trigger.toggle.session-restore' "$H/.config/omarchy/extensions/omarchy-menu.jsonc")" 1
   run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu remove
   check "menu remove takes it out" not grep -q session-restore "$H/.config/omarchy/extensions/omarchy-menu.jsonc"
+
+  # A menu whose last entry has no comma after it (valid JSON, and how most
+  # people's files look). The row must not leave the file unreadable: one
+  # missing comma and Omarchy ignores every entry in it.
+  M="$H/.config/omarchy/extensions/omarchy-menu.jsonc"
+  printf '{\n  "style.lockscreen": {"label":"Lock Screen","action":"true"}\n  // the end\n\n}\n' >"$M"
+  run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu add
+  # Read it the way Omarchy's menu does: drop comment-only lines and commas
+  # before a closing brace, then parse.
+  reads() { sed -E '/^[[:space:]]*\/\//d' "$M" | perl -0pe 's/,(\s*[}\]])/$1/g' | jq -e "$1" >/dev/null; }
+  check "after menu add, the menu still reads as JSON" reads 'type == "object"'
+  check "after menu add, the other entries are kept" reads '."style.lockscreen".label == "Lock Screen"'
+  check "after menu add, the row is there" reads '."trigger.toggle.session-restore".label == "Reopen Windows"'
+  run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu remove
+  check "after menu remove, the menu still reads as JSON" reads '."style.lockscreen".label == "Lock Screen"'
+  # The first-run tip offers the menu switch when it isn't there yet, and its
+  # button runs "menu add".
+  printf '{\n}\n' >"$M"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s/tip"\n' "$SANDBOX" >"$SANDBOX/stubs/omarchy-notification-send"
+  run env HOME="$H" bash -c "source '$REPO/bin/omarchy-session-restore'; first_run_tip"
+  check "first run offers the menu switch" grep -qx "Add switch to menu" "$SANDBOX/tip"
+  check "the offer's button runs menu add" eq "$(tail -n 2 "$SANDBOX/tip" | paste -sd' ')" "menu add"
+  run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu add
+  run env HOME="$H" bash -c "source '$REPO/bin/omarchy-session-restore'; first_run_tip"
+  check "with the switch already there, it says where it is" grep -q "Trigger › Toggle › Reopen Windows" "$SANDBOX/tip"
+  printf '#!/bin/sh\nexit 0\n' >"$SANDBOX/stubs/omarchy-notification-send"
+
+  # A file that is already broken is left alone, not made worse.
+  printf '{\n  "a": {"label":"A"}\n  "b": {"label":"B"}\n}\n' >"$M"; cp "$M" "$SANDBOX/broken"
+  check "menu add refuses a menu file that is not JSON" not run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu add
+  check "and leaves it as it was" cmp -s "$M" "$SANDBOX/broken"
   exit $((fail > 0))
 ) || fail=$((fail + 1))
 

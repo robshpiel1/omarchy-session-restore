@@ -103,7 +103,7 @@ echo "plugin"
   sleep 30 & w=$!; echo "$w" >"$RUNTIME_DIR/watch.pid"
   check "status sees the watcher" eq "$(watcher_pid)" "$w"
   cmd_stop; sleep 0.2
-  check "stop ends the watcher" not kill -0 "$w"
+  check "stop ends the watcher" not kill -0 "$w" 2>/dev/null
   check "stop with nothing running is fine" cmd_stop
   exit $((fail > 0))
 ) || fail=$((fail + 1))

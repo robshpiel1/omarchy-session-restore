@@ -21,6 +21,9 @@ matches() { [[ $1 =~ $2 ]]; }
 eq() { [[ $1 == "$2" ]] || { printf '       expected: %s\n       got:      %s\n' "$2" "$1"; return 1; }; }
 
 SANDBOX=$(mktemp -d)
+# Keep every command away from the real config: tests that pass HOME alone
+# would otherwise still follow XDG_CONFIG_HOME and friends to the real files.
+export XDG_CONFIG_HOME=$SANDBOX/xdg/config XDG_STATE_HOME=$SANDBOX/xdg/state XDG_DATA_HOME=$SANDBOX/xdg/data XDG_DATA_DIRS=$SANDBOX/xdg/none
 trap 'rm -rf "$SANDBOX"' EXIT
 
 echo "helpers"
@@ -166,6 +169,37 @@ EOF
   check "menu add (plugin) adds the row once" eq "$(grep -c 'trigger.toggle.session-restore' "$H/.config/omarchy/extensions/omarchy-menu.jsonc")" 1
   run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu remove
   check "menu remove takes it out" not grep -q session-restore "$H/.config/omarchy/extensions/omarchy-menu.jsonc"
+
+  # A menu whose last entry has no comma after it (valid JSON, and how most
+  # people's files look). The row must not leave the file unreadable: one
+  # missing comma and Omarchy ignores every entry in it.
+  M="$H/.config/omarchy/extensions/omarchy-menu.jsonc"
+  printf '{\n  "style.lockscreen": {"label":"Lock Screen","action":"true"}\n  // the end\n\n}\n' >"$M"
+  run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu add
+  # Read it the way Omarchy's menu does: drop comment-only lines and commas
+  # before a closing brace, then parse.
+  reads() { sed -E '/^[[:space:]]*\/\//d' "$M" | perl -0pe 's/,(\s*[}\]])/$1/g' | jq -e "$1" >/dev/null; }
+  check "after menu add, the menu still reads as JSON" reads 'type == "object"'
+  check "after menu add, the other entries are kept" reads '."style.lockscreen".label == "Lock Screen"'
+  check "after menu add, the row is there" reads '."trigger.toggle.session-restore".label == "Reopen Windows"'
+  run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu remove
+  check "after menu remove, the menu still reads as JSON" reads '."style.lockscreen".label == "Lock Screen"'
+  # The first-run tip offers the menu switch when it isn't there yet, and its
+  # button runs "menu add".
+  printf '{\n}\n' >"$M"
+  printf '#!/bin/sh\nprintf "%%s\\n" "$@" >"%s/tip"\n' "$SANDBOX" >"$SANDBOX/stubs/omarchy-notification-send"
+  run env HOME="$H" bash -c "source '$REPO/bin/omarchy-session-restore'; first_run_tip"
+  check "first run offers the menu switch" grep -qx "Add switch to menu" "$SANDBOX/tip"
+  check "the offer's button runs menu add" eq "$(tail -n 2 "$SANDBOX/tip" | paste -sd' ')" "menu add"
+  run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu add
+  run env HOME="$H" bash -c "source '$REPO/bin/omarchy-session-restore'; first_run_tip"
+  check "with the switch already there, it says where it is" grep -q "Trigger › Toggle › Reopen Windows" "$SANDBOX/tip"
+  printf '#!/bin/sh\nexit 0\n' >"$SANDBOX/stubs/omarchy-notification-send"
+
+  # A file that is already broken is left alone, not made worse.
+  printf '{\n  "a": {"label":"A"}\n  "b": {"label":"B"}\n}\n' >"$M"; cp "$M" "$SANDBOX/broken"
+  check "menu add refuses a menu file that is not JSON" not run env HOME="$H" "$REPO/bin/omarchy-session-restore" menu add
+  check "and leaves it as it was" cmp -s "$M" "$SANDBOX/broken"
   exit $((fail > 0))
 ) || fail=$((fail + 1))
 

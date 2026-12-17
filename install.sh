@@ -84,7 +84,7 @@ $END
 EOF
 
 # --- menu row ----------------------------------------------------------------
-step "Adding \"Reopen Windows at Login\" to the Omarchy menu (Trigger > Toggle)"
+step "Adding \"Reopen Windows\" to the Omarchy menu (Trigger > Toggle)"
 "$BIN" menu add >/dev/null
 
 # --- default: on -------------------------------------------------------------

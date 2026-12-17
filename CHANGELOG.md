@@ -10,6 +10,9 @@
 - `uninstall.sh` keeps the on/off setting (like saved sessions) unless
   `--purge`, so switching to the plugin leaves reopening on
 - README: switching from the install script to the plugin
+- `start` only restores within the first 5 minutes of a session, so adding or
+  enabling the plugin while your apps are open just starts saving instead of
+  opening everything a second time
 
 ## 0.3.0
 

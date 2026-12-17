@@ -28,6 +28,7 @@ SAVE_DEBOUNCE=${OSR_SAVE_DEBOUNCE:-3}    # seconds of quiet after a window event
 SAVE_INTERVAL=${OSR_SAVE_INTERVAL:-60}   # periodic save (catches terminal cwd changes)
 RESTORE_TIMEOUT=${OSR_RESTORE_TIMEOUT:-120}  # the whole restore
 WINDOW_TIMEOUT=${OSR_WINDOW_TIMEOUT:-30}     # one app to show its window
+LOGIN_WINDOW=${OSR_LOGIN_WINDOW:-300}        # a start later than this after login doesn't restore
 
 # Windows that are never saved. Match the window class (extended regex). Users
 # add their own in ~/.config/omarchy-session-restore/skip.
@@ -682,7 +683,13 @@ cmd_start() {
   if [[ ! -f $marker ]]; then
     rm -f "$READY_FILE"
     log "login: $NAME $VERSION"
-    if enabled && [[ -f $SESSION_FILE ]]; then
+    local age
+    age=$(session_age)
+    if (( age > LOGIN_WINDOW )); then
+      # Installed or enabled in the middle of a session (the plugin being
+      # added): the windows are already open, so there is nothing to reopen.
+      log "started ${age}s into the session, not at login: not restoring"
+    elif enabled && [[ -f $SESSION_FILE ]]; then
       # Let the desktop and the hidden prewarm browser come up first, so web apps
       # open in it instead of racing it.
       sleep 2
@@ -706,6 +713,14 @@ cmd_start() {
   fi
   touch "$READY_FILE"
   exec "$0" watch
+}
+
+# Seconds since this Hyprland session started (0 if it can't tell).
+session_age() {
+  local pid age
+  pid=$(pgrep -o -x Hyprland 2>/dev/null) || pid=$(pgrep -o -f '[H]yprland' 2>/dev/null) || { echo 0; return; }
+  age=$(ps -o etimes= -p "$pid" 2>/dev/null | tr -d ' ')
+  [[ $age =~ ^[0-9]+$ ]] && echo "$age" || echo 0
 }
 
 watcher_pid() {

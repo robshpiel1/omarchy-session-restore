@@ -18,6 +18,27 @@ logging back in"**: restart, log in, and your desktop is back the way it was.
 
 ## Install
 
+Pick **one** of the two ways. Don't use both: if you installed with
+`install.sh` before, run `./uninstall.sh` first (your saved sessions are kept).
+
+### As an Omarchy plugin (recommended)
+
+```bash
+omarchy plugin add https://github.com/robshpiel1/omarchy-session-restore.git --enable
+```
+
+That's all. The plugin runs as a background service inside the Omarchy shell.
+It changes none of your config files, and it starts saving your windows right
+away. The first time it runs, it turns reopening at login **on**.
+
+Omarchy warns that plugins run unsandboxed. This one runs only its bundled
+script, `bin/omarchy-session-restore`, which you can read in full. See
+[What it runs and writes](#what-it-runs-and-writes).
+
+### With the install script
+
+For anyone who'd rather not use the plugin system:
+
 ```bash
 git clone https://github.com/robshpiel1/omarchy-session-restore.git
 cd omarchy-session-restore
@@ -39,9 +60,9 @@ Running `./install.sh` again upgrades the installed copy and leaves your on/off 
 
 | Where | How |
 |---|---|
-| Omarchy menu | **Trigger › Toggle › Reopen Windows at Login** (✓ when on) |
+| Omarchy menu (install-script version) | **Trigger › Toggle › Reopen Windows at Login** (✓ when on) |
 | Omarchy CLI | `omarchy toggle session-restore` (or `... on` / `... off`) |
-| This tool | `omarchy-session-restore on`, `off` or `toggle` |
+| This tool | `omarchy-session-restore on`, `off` or `toggle` (as a plugin: `~/.config/omarchy/plugins/io.github.robshpiel1.session-restore/bin/omarchy-session-restore`) |
 
 When it's off, your windows are still saved, so turning it back on takes
 effect at the very next login.
@@ -163,7 +184,8 @@ With it on, the restored browser window comes back with the tabs you had open.
 
 | Path | What |
 |---|---|
-| `~/.local/bin/omarchy-session-restore` | the command |
+| `~/.local/bin/omarchy-session-restore` | the command (install-script version) |
+| `~/.config/omarchy/plugins/io.github.robshpiel1.session-restore/` | the plugin (plugin version) |
 | `~/.local/state/omarchy-session-restore/session.json` | the last saved session |
 | `~/.local/state/omarchy-session-restore/history/` | older sessions |
 | `~/.local/state/omarchy-session-restore/log` | what it did at each login |
@@ -172,17 +194,58 @@ With it on, the restored browser window comes back with the tabs you had open.
 
 ## Uninstall
 
+**Plugin:**
+
+```bash
+omarchy plugin remove io.github.robshpiel1.session-restore
+```
+
+Removing or disabling the plugin stops the background saver. To also forget
+the on/off setting and saved sessions:
+
+```bash
+rm -f ~/.local/state/omarchy/toggles/session-restore
+rm -rf ~/.local/state/omarchy-session-restore ~/.config/omarchy-session-restore
+```
+
+**Install script:**
+
 ```bash
 ./uninstall.sh            # keeps saved sessions and your skip list
 ./uninstall.sh --purge    # removes those too
 ```
+
+## What it runs and writes
+
+So you know exactly what you're installing:
+
+- **At login:** if reopening is on, it launches the apps from your last
+  session with `uwsm-app`, `omarchy-launch-browser` and
+  `omarchy-launch-webapp`, and the programs that were running in your
+  terminals (with the exceptions listed under
+  [Programs running in terminals](#programs-running-in-terminals)). It adds
+  temporary Hyprland window rules, and briefly moves the mouse pointer, to
+  place windows. Both are undone when the restore finishes.
+- **While you work:** a small watcher (`bash` plus `socat`) listens to
+  Hyprland's window events and saves the session. It doesn't use the network.
+- **Never:** `sudo` or any other privileges, network requests (the only network
+  check is a local `ip route` lookup before opening web apps), or changes to
+  files outside the paths listed under [Files](#files).
+- **Needs:** Omarchy 4, `jq` and `socat` (both ship with Omarchy).
 
 ## Development
 
 ```bash
 ./install.sh --link   # symlink ~/.local/bin to this checkout, so edits apply at once
 tests/run.sh          # unit tests plus an install/uninstall round trip in a scratch home
+omarchy plugin validate .                                  # the plugin manifest and layout
+/usr/lib/qt6/bin/qmllint -I "$OMARCHY_PATH/shell" Service.qml
 ```
+
+The plugin is `manifest.json` plus `Service.qml`, a thin service that runs
+`bin/omarchy-session-restore start` when the shell starts and `stop` when the
+plugin is disabled. The script restores only once per login, so restarting
+the shell doesn't reopen anything.
 
 The tests don't need Hyprland, and CI runs them together with ShellCheck.
 For a live check, `restore --dry-run` shows what would be launched, and

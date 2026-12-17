@@ -72,6 +72,31 @@ echo "helpers"
   exit $((fail > 0))
 ) || fail=$((fail + 1))
 
+echo "plugin"
+(
+  m=$REPO/manifest.json
+  check "manifest is valid JSON" jq -e . "$m"
+  check "manifest schemaVersion is 1" eq "$(jq -r .schemaVersion "$m")" "1"
+  check "manifest id is not in the omarchy namespace" not matches "$(jq -r .id "$m")" '^omarchy\.'
+  check "manifest has what the marketplace requires" jq -e '.name and .version and .author and .description and (.kinds | index("service"))' "$m"
+  check "service entry point exists" test -f "$REPO/$(jq -r .entryPoints.service "$m")"
+  check "plugin and script versions match" eq "$(jq -r .version "$m")" "$(sed -n 's/^VERSION="\(.*\)"/\1/p' "$REPO/bin/omarchy-session-restore")"
+  check "README and LICENSE at the root" test -f "$REPO/README.md" -a -f "$REPO/LICENSE"
+  check "no symlinks in the plugin" eq "$(find "$REPO" -path "$REPO/.git" -prune -o -type l -print | head -n1)" ""
+  check "bundled script is executable" test -x "$REPO/bin/omarchy-session-restore"
+
+  export HOME=$SANDBOX/plug XDG_STATE_HOME=$SANDBOX/plug/.local/state
+  # shellcheck source=../bin/omarchy-session-restore
+  source "$REPO/bin/omarchy-session-restore"
+  RUNTIME_DIR=$SANDBOX/plug/run; mkdir -p "$RUNTIME_DIR"
+  sleep 30 & w=$!; echo "$w" >"$RUNTIME_DIR/watch.pid"
+  check "status sees the watcher" eq "$(watcher_pid)" "$w"
+  cmd_stop; sleep 0.2
+  check "stop ends the watcher" not kill -0 "$w"
+  check "stop with nothing running is fine" cmd_stop
+  exit $((fail > 0))
+) || fail=$((fail + 1))
+
 echo "install / uninstall"
 (
   H=$SANDBOX/home

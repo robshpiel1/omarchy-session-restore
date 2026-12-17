@@ -90,6 +90,14 @@ effect at the very next login.
 
 ## Commands
 
+Installed as a plugin, the command lives in the plugin's folder, not on your
+`PATH`. To type it by name, link it into `~/.local/bin` once. The link keeps
+pointing at the current version when the plugin updates:
+
+```bash
+ln -s ~/.config/omarchy/plugins/io.github.robshpiel1.session-restore/bin/omarchy-session-restore ~/.local/bin/
+```
+
 ```text
 omarchy-session-restore status            is it on, is it saving, when it last saved
 omarchy-session-restore list              the windows it will reopen
